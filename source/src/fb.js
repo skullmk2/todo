@@ -34,6 +34,7 @@ const tgRef = () => doc(db, 'users', uid, 'meta', 'telegram');
 const jobsCol = () => collection(db, 'users', uid, 'jobs');
 const uploadRef = (pid, ...rest) => doc(db, 'users', uid, 'uploads', pid, ...rest);
 const appCfgRef = () => doc(db, 'config', 'app');
+const shortcutRef = () => doc(db, 'users', uid, 'meta', 'shortcut');
 
 /* 화면이 들고 있는 최신 상태 (영구 삭제 시 사진·일정 정보 찾을 때 씀) */
 const cache = { items: new Map(), state: null };
@@ -41,8 +42,30 @@ let unsubs = [];
 
 const ITEM_DEFAULTS = {
   cat: '', text: '', memo: '', done: false, created: 0, doneAt: 0, due: '', alertAt: null, star: false, order: 0,
-  qty: '', price: '', repeat: '', archived: false, subs: [], photos: [], eventId: '', actual: '', preview: null, deletedAt: 0
+  qty: '', price: '', repeat: '', archived: false, subs: [], photos: [], eventId: '', actual: '', preview: null, deletedAt: 0,
+  pre: [], sendQ: [], nextAt: null
 };
+
+/**
+ * 알림 보낼 시각 목록 계산
+ *  alertAt: 사용자가 정한 알림 시각, pre: 미리 알림(분 전) 목록
+ *  → sendQ: 앞으로 보낼 시각들(오름차순), nextAt: 가장 가까운 것 (작업 담당이 이걸로 찾음)
+ */
+function sched(alertAt, pre) {
+  if (!alertAt) return { sendQ: [], nextAt: null };
+  const now = Date.now();
+  const q = (pre || []).map(m => alertAt - m * 60000).concat([alertAt])
+    .filter((t, i, a) => t > now && a.indexOf(t) === i).sort((a, b) => a - b);
+  return { sendQ: q, nextAt: q.length ? q[0] : null };
+}
+/** 알림 관련 필드가 바뀌면 보낼 시각도 다시 계산해서 fields 에 넣음 */
+function withSched(id, fields) {
+  if (!('alertAt' in fields) && !('pre' in fields)) return fields;
+  const base = cache.items.get(id) || {};
+  const at = 'alertAt' in fields ? fields.alertAt : base.alertAt;
+  const pre = 'pre' in fields ? fields.pre : base.pre;
+  return Object.assign(fields, sched(at, pre), { autoAt: null });
+}
 const CAL_FIELDS = ['cat', 'text', 'memo', 'done', 'due', 'deletedAt'];
 
 function clean(o) {
@@ -57,7 +80,7 @@ function job(type, payload) {
 }
 /** 저장이 서버에 반영된 뒤 알림 시각을 작업 담당에게 알려줌 */
 function withAlerts(p, list) {
-  const ats = list.map(x => x && x.alertAt).filter(t => typeof t === 'number' && t > 0);
+  const ats = list.map(x => x && x.nextAt).filter(t => typeof t === 'number' && t > 0);
   if (ats.length) p.then(() => notify({ at: ats }), () => {});
   return p;
 }
@@ -72,6 +95,7 @@ function notify(req) {
   if (req.at) pend.at = pend.at.concat(req.at);
   if (req.settings) pend.settings = true;
   if (req.resync) pend.resync = true;
+  if (req.shortcutKey !== undefined) pend.shortcutKey = req.shortcutKey;
   clearTimeout(pendTimer);
   pendTimer = setTimeout(flush, 400);
 }
@@ -89,7 +113,7 @@ async function flush() {
     Object.assign(workerState, { ok: true, error: '', at: Date.now() });
   } catch (e) {
     // 다시 보낼 때 빠지지 않게 되돌려 둠
-    pend = pend ? { at: req.at.concat(pend.at), settings: req.settings || pend.settings, resync: req.resync || pend.resync } : req;
+    pend = pend ? Object.assign({}, req, pend, { at: req.at.concat(pend.at), settings: req.settings || pend.settings, resync: req.resync || pend.resync }) : req;
     needRetry = true;
     Object.assign(workerState, { ok: false, error: String((e && e.message) || e), at: Date.now() });
   }
@@ -116,6 +140,7 @@ function resetPassword(email) { return sendPasswordResetEmail(auth, email); }
 /* ---------- 실시간 동기화 ---------- */
 function startListening(h) {
   stopListening();
+  let migrated = false;
   unsubs.push(onSnapshot(itemsCol(), { includeMetadataChanges: true }, snap => {
     cache.items.clear();
     const list = [];
@@ -125,6 +150,11 @@ function startListening(h) {
       list.push(it);
     });
     h.onItems(list, { pending: snap.metadata.hasPendingWrites, fromCache: snap.metadata.fromCache });
+    // 예전 버전에서 넣은 알림(보낼 시각 목록이 없는 것)은 한 번 다시 계산
+    if (!migrated && !snap.metadata.fromCache) {
+      migrated = true;
+      list.filter(i => i.alertAt > Date.now() && !(i.sendQ && i.sendQ.length)).forEach(i => api.updateItem(i.id, { alertAt: i.alertAt }));
+    }
   }, e => h.onError && h.onError(e)));
   unsubs.push(onSnapshot(stateRef(), snap => {
     const s = snap.exists() ? snap.data() : null;
@@ -134,6 +164,7 @@ function startListening(h) {
   unsubs.push(onSnapshot(tgRef(), snap => { h.onTelegram && h.onTelegram(snap.exists() ? snap.data() : null); }, () => {}));
   unsubs.push(onSnapshot(pushRef(), snap => { h.onPush && h.onPush(snap.exists() ? snap.data() : null); }, () => {}));
   onWorker = h.onWorker || null;
+  unsubs.push(onSnapshot(shortcutRef(), snap => { h.onShortcut && h.onShortcut(snap.exists() ? snap.data() : null); }, () => {}));
   unsubs.push(onSnapshot(appCfgRef(), snap => {
     const url = (snap.exists() && snap.data().workerUrl) || '';
     const changed = url !== workerUrl;
@@ -153,19 +184,22 @@ function newItemData(it) {
   const d = Object.assign({}, ITEM_DEFAULTS, clean(it));
   delete d.id;
   d.created = it.created || Date.now();
+  Object.assign(d, sched(d.alertAt, d.pre), { autoAt: null });
   return d;
 }
 
 const api = {
   addItem(it) {
-    const p = withAlerts(setDoc(itemRef(it.id), newItemData(it)), [it]);
+    const d = newItemData(it);
+    const p = withAlerts(setDoc(itemRef(it.id), d), [d]);
     if (it.due) calJob(it.id);
     return p;
   },
   addItems(list) {
     const b = writeBatch(db);
-    list.forEach(it => b.set(itemRef(it.id), newItemData(it)));
-    const p = withAlerts(b.commit(), list);
+    const ds = list.map(it => newItemData(it));
+    list.forEach((it, k) => b.set(itemRef(it.id), ds[k]));
+    const p = withAlerts(b.commit(), ds);
     list.filter(it => it.due).forEach(it => calJob(it.id));
     return p;
   },
@@ -174,14 +208,16 @@ const api = {
     if (f.done === true && !f.doneAt) f.doneAt = Date.now();
     if (f.done === false) { f.doneAt = 0; if (f.actual === undefined) f.actual = ''; }
     delete f.id;
+    withSched(id, f);
     const p = withAlerts(updateDoc(itemRef(id), f), [f]);
     if (Object.keys(f).some(k => CAL_FIELDS.indexOf(k) >= 0)) calJob(id);
     return p;
   },
   updateItems(ids, fields) {
     const b = writeBatch(db);
-    ids.forEach(id => b.update(itemRef(id), clean(fields)));
-    return withAlerts(b.commit(), [fields]);
+    const fs = ids.map(id => withSched(id, clean(Object.assign({}, fields))));
+    ids.forEach((id, k) => b.update(itemRef(id), fs[k]));
+    return withAlerts(b.commit(), fs);
   },
   /** 삭제 = 휴지통 (30일 뒤 작업 담당이 영구 삭제) */
   deleteItem(id) {
@@ -201,6 +237,7 @@ const api = {
     d.done = !!it.done; d.doneAt = it.doneAt || 0; d.archived = !!it.archived; d.deletedAt = 0;
     d.photos = it.photos || []; d.actual = it.actual === undefined ? '' : it.actual; d.preview = it.preview || null;
     d.eventId = it.eventId || '';
+    Object.assign(d, sched(d.alertAt, d.pre));
     const p = withAlerts(setDoc(itemRef(it.id), d), [d]);
     calJob(it.id);
     return p;
@@ -241,6 +278,9 @@ const api = {
     const st = cache.state || {};
     const cats = (st.cats || []).map(c => c === oldName ? newName : c);
     const patch = { cats };
+    if (st.catCfg && st.catCfg[oldName]) {
+      const cfg = Object.assign({}, st.catCfg); cfg[newName] = cfg[oldName]; delete cfg[oldName]; patch.catCfg = cfg;
+    }
     if (st.settings && st.settings.mailShopCat === oldName) patch.settings = Object.assign({}, st.settings, { mailShopCat: newName });
     const b = writeBatch(db);
     const changed = [...cache.items.values()].filter(i => i.cat === oldName);
@@ -257,12 +297,19 @@ const api = {
     const now = Date.now();
     const moved = [...cache.items.values()].filter(i => i.cat === name && !i.deletedAt);
     moved.forEach(i => b.update(itemRef(i.id), { deletedAt: now }));
-    b.set(stateRef(), { cats }, { merge: true });
+    const st = cache.state || {};
+    const patch = { cats };
+    if (st.catCfg && st.catCfg[name]) { const cfg = Object.assign({}, st.catCfg); delete cfg[name]; patch.catCfg = cfg; }
+    b.set(stateRef(), patch, { merge: true });
     const p = b.commit();
     moved.filter(i => i.eventId).forEach(i => calJob(i.id));
     return p;
   },
   reorderCategories(order) { return saveState({ cats: order }); },
+  /** 카테고리별 칸·자동 알림 설정 (통째로 저장) */
+  saveCatCfg(cfg) {
+    return updateDoc(stateRef(), { catCfg: cfg }).then(() => notify({ settings: true }));
+  },
 
   /* --- 설정 --- */
   saveSettings(s) {
@@ -274,6 +321,16 @@ const api = {
   },
   saveWorkerUrl(url) { return setDoc(appCfgRef(), { workerUrl: url, at: Date.now() }, { merge: true }); },
   pingWorker() { notify({ resync: true }); return Promise.resolve(); },
+  /** 시리·단축어용 키 새로 만들기 (예전 키는 더 이상 안 됨) */
+  async makeShortcutKey() {
+    const a = new Uint8Array(24); crypto.getRandomValues(a);
+    const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+    const key = Array.from(a, x => abc[x % abc.length]).join('');
+    await setDoc(shortcutRef(), { key, at: Date.now() });
+    notify({ shortcutKey: key });
+    return key;
+  },
+  backupNow() { return job('backup'); },
   sendTest(channels) { return job('test', { channels }); },
 
   /* --- 텔레그램 (토큰 저장 → 작업 담당이 1분 안에 연결 확인) --- */

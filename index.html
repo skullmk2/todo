@@ -167,6 +167,14 @@
   .field textarea { resize: vertical; min-height: 64px; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   .inline { display: flex; gap: 6px; align-items: center; }
+  .prechips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .prechips button, .catopts button { border: 1px solid var(--line); background: var(--bg); color: var(--sub); border-radius: 999px; padding: 4px 10px; font-size: 13px; font-family: inherit; cursor: pointer; }
+  .prechips button.on, .catopts button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .catopts { display: flex; flex-wrap: wrap; gap: 5px; margin: 2px 0 12px; }
+  .catopts button { font-size: 12px; padding: 3px 9px; }
+  .kv { display: flex; gap: 6px; align-items: center; margin: 4px 0; }
+  .kv code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font-size: 12px; }
+  ol.steps { margin: 6px 0 0; padding-left: 20px; font-size: 13px; color: var(--sub); line-height: 1.6; }
   .inline input { flex: 1; min-width: 0; }
   .seg { display: flex; gap: 6px; flex-wrap: wrap; }
   .seg button { flex: 1; }
@@ -350,25 +358,30 @@
     <div class="field"><label>내용</label><input id="eText"></div>
     <div class="field"><label>메모 · 링크</label><textarea id="eMemo"></textarea></div>
     <div class="grid2">
-      <div class="field"><label>기한</label><div class="inline"><input type="date" id="eDue"><button class="btn sm" onclick="$('eDue').value=''">지우기</button></div>
+      <div class="field" id="eDueWrap"><label>기한</label><div class="inline"><input type="date" id="eDue"><button class="btn sm" onclick="$('eDue').value=''">지우기</button></div>
         <button class="link accent" style="font-size:13px;padding:6px 0 0" onclick="closeModal('editDim');openSnooze(editingId)">⏰ 미루기</button></div>
-      <div class="field"><label>반복</label>
+      <div class="field" id="eRepeatWrap"><label>반복</label>
         <select id="eRepeat"><option value="">반복 없음</option><option value="daily">매일</option><option value="weekly">매주</option><option value="monthly">매월</option><option value="yearly">매년</option></select></div>
-      <div class="field"><label>수량</label><input type="number" id="eQty" min="0" inputmode="numeric"></div>
-      <div class="field"><label>가격 (1개당, 원)</label><input type="number" id="ePrice" min="0" inputmode="numeric"></div>
+      <div class="field" id="eQtyWrap"><label>수량</label><input type="number" id="eQty" min="0" inputmode="numeric"></div>
+      <div class="field" id="ePriceWrap"><label>가격 (1개당, 원)</label><input type="number" id="ePrice" min="0" inputmode="numeric"></div>
     </div>
-    <div class="field"><label>🔔 알림 시각</label>
-      <div class="inline"><input type="datetime-local" id="eAlert"><button class="btn sm" onclick="$('eAlert').value=''">지우기</button></div></div>
+    <div class="field" id="eAlertWrap"><label>🔔 알림 시각</label>
+      <div class="inline"><input type="datetime-local" id="eAlert" onchange="renderEPre()"><button class="btn sm" onclick="$('eAlert').value='';renderEPre()">지우기</button></div>
+      <div id="ePreWrap" style="margin-top:8px"><div class="hint" style="margin:0 0 4px">미리 알림 (여러 개 고를 수 있어요)</div><div class="prechips" id="ePre"></div></div></div>
     <div class="field" id="eActualWrap"><label>실제 쓴 금액 (원)</label><input type="number" id="eActual" min="0" inputmode="numeric"></div>
     <label class="opt"><input type="checkbox" id="eStar"> ★ 중요 (맨 위에 고정)</label>
 
+    <div id="eSubsWrap">
     <h3>체크리스트</h3>
     <div id="eSubs"></div>
     <form class="inline" onsubmit="onAddSub(event)"><input id="eSubNew" placeholder="세부 할일 추가" autocomplete="off" style="border:1px solid var(--line);background:var(--bg);color:var(--text);border-radius:8px;padding:8px 9px;font-size:15px;font-family:inherit"><button class="btn sm" type="submit">추가</button></form>
+    </div>
 
+    <div id="ePhotoWrap">
     <h3>사진</h3>
     <div class="thumbs" id="ePhotos"></div>
     <input type="file" id="photoInput" accept="image/*" multiple style="display:none" onchange="onPickPhotos(this)">
+    </div>
 
     <h3>카테고리</h3>
     <div class="seg" id="eCat"></div>
@@ -439,7 +452,8 @@
       <button class="btn primary" type="submit">추가</button>
     </form>
     <div id="catList" style="margin-top:14px"></div>
-    <p class="hint">이름을 고치면 바로 저장돼요. 카테고리를 삭제하면 안에 있던 항목은 휴지통으로 가요.</p>
+    <p class="hint">이름을 고치면 바로 저장돼요. 카테고리를 삭제하면 안에 있던 항목은 휴지통으로 가요.<br>
+      아래 칸 버튼으로 카테고리마다 수정 화면에 보일 칸을 고를 수 있어요. <b>📅 자동 알림</b>을 켜면 알림 시각 없이 기한만 있는 항목도 기한 당일 정한 시각에 알려줘요.</p>
     <div class="actions"><button class="btn" onclick="closeModal('catDim')">닫기</button></div>
   </div>
 </div>
@@ -464,7 +478,13 @@
     <h3>🔔 시간 알림 받을 곳</h3>
     <label class="opt"><input type="checkbox" id="sAlPush"> 푸시</label>
     <label class="opt"><input type="checkbox" id="sAlTg"> 텔레그램</label>
-    <p class="hint">항목에 알림 시각을 넣으면 그 시각(그 1분 안)에 보내요.</p>
+    <p class="hint">항목에 알림 시각을 넣으면 그 시각(그 1분 안)에 보내요. 미리 알림은 항목 수정 화면에서 골라요.</p>
+    <div class="field"><label>📅 기한 자동 알림 시각</label>
+      <select id="sAutoHour"></select>
+      <p class="hint" style="margin:4px 0 0">알림 시각 없이 기한만 있는 항목을 기한 당일 이 시각에 알려줘요. 어느 카테고리에 할지는 카테고리 관리(＋)에서 골라요.</p></div>
+    <div class="field"><label>🔁 완료 안 하면 다시 알림</label>
+      <div class="inline"><select id="sNagEvery"><option value="0">끄기</option><option value="10">10분마다</option><option value="30">30분마다</option><option value="60">1시간마다</option></select>
+        <select id="sNagMax"><option value="1">1번</option><option value="2">2번</option><option value="3">3번</option></select></div></div>
 
     <h3>☀️ 매일 요약</h3>
     <label class="opt"><input type="checkbox" id="sEnabled" onchange="syncSetUI()"> <b>매일 요약 받기</b></label>
@@ -491,6 +511,12 @@
     <h3>📅 구글 캘린더</h3>
     <label class="opt"><input type="checkbox" id="sCal"> 기한 있는 항목을 '할일' 캘린더에 넣기</label>
     <p class="hint" style="margin-left:26px">완료하면 제목 앞에 ✔가 붙어요. 처음 켜면 지금 있는 항목도 같이 들어가요.</p>
+
+    <h3>🎙 시리·단축어로 추가</h3>
+    <div id="scBox"></div>
+
+    <h3>💾 자동 백업</h3>
+    <div id="bkBox"></div>
 
     <h3>🛠 작업 담당 (Apps Script)</h3>
     <div id="workerBox"></div>

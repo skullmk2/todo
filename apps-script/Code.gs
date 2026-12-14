@@ -6,9 +6,10 @@
  *      사진 드라이브로 옮기기, 링크 미리보기, 텔레그램 연결, 테스트 발송, 캘린더 등록,
  *      그리고 "이 시각에 알림 있음" 메모
  *  ● 1분 트리거(tick): 메모장(스크립트 속성)과 시계만 비교하고 바로 끝남
- *      알림 시각이나 요약 시각이 됐을 때만 Firestore를 열어서 보냄
+ *      알림·기한 자동 알림·요약 시각이 됐을 때만 Firestore를 열어서 보냄
  *      1시간에 한 번은 Firestore 전체를 훑어 메모장을 맞추고, 남은 작업을 처리
- *      하루 한 번 30일 지난 휴지통 비우기
+ *      하루 한 번 30일 지난 휴지통 비우기, 일주일에 한 번 구글 시트로 백업
+ *  ● 시리·단축어: 단축어 키로 항목 추가 (doPost 에 key + text)
  *
  * 쓸 수 있는 계정: 이 스크립트 주인 계정 + 스크립트 속성 ALLOWED_EXTRA (쉼표로 구분한 이메일)
  *   → 바꾼 뒤 setup 을 다시 실행하면 Firestore 규칙이 쓰는 목록(config/access)도 같이 바뀌어요.
@@ -28,8 +29,18 @@ const PHOTO_FOLDER = '할일 사진';
 const TRASH_DAYS = 30;
 const SYNC_EVERY = 60 * 60 * 1000;     // 1시간마다 전체 맞추기
 const PURGE_HOUR = 4;                  // 휴지통 비우기는 새벽 4시 이후 하루 한 번
+const BACKUP_DAYS = 7;                 // 백업 주기
+const BACKUP_KEEP = 8;                 // 사람마다 최근 몇 개 남길지
+const BACKUP_FOLDER = '할일 백업';
 const DEFAULT_SETTINGS = { alPush: true, alTg: false, mailEnabled: false, mailHour: 7, chPush: true, chMail: false, chTg: false,
-  mailDue: true, mailSoon: true, mailStar: true, mailShop: false, mailShopCat: '살거', calEnabled: false };
+  mailDue: true, mailSoon: true, mailStar: true, mailShop: false, mailShopCat: '살거', calEnabled: false,
+  autoHour: 9, nagEvery: 30, nagMax: 1 };
+const DEFAULT_CATS = ['할거', '볼거', '살거'];
+/** 카테고리별 칸·자동 알림 기본값 (앱의 catCfgOf 와 같게) */
+function catCfgOf_(cfg, name) {
+  const d = { price: name === '살거', due: true, subs: true, photo: true, auto: name !== '볼거' };
+  return Object.assign(d, (cfg || {})[name] || {});
+}
 
 /* ===== 지금 처리 중인 사용자 ===== */
 
@@ -42,7 +53,9 @@ function asUser_(uid, fn) {
 }
 
 /* ===== 메모장 (스크립트 속성) =====
- * 'U:<uid>' → { email, next(다음 알림 ms, 0=없음), sumH(요약 시각, -1=끔), sumLast(마지막 요약 날짜) }
+ * 'U:<uid>' → { email, next(다음 알림 ms, 0=없음), sumH(요약 시각, -1=끔), sumLast(마지막 요약 날짜),
+ *              autoH(기한 자동 알림 시각, -1=끔), autoLast(마지막 자동 알림 날짜), kh(단축어 키 지문) }
+ * 'K:<단축어 키 지문>' → uid
  */
 
 function props_() { return PropertiesService.getScriptProperties(); }
@@ -51,7 +64,7 @@ function getUser_(uid) {
   return v ? JSON.parse(v) : null;
 }
 function saveUser_(uid, patch) {
-  const u = Object.assign({ email: '', next: 0, sumH: -1, sumLast: '' }, getUser_(uid) || {}, patch);
+  const u = Object.assign({ email: '', next: 0, sumH: -1, sumLast: '', autoH: -1, autoLast: '', kh: '' }, getUser_(uid) || {}, patch);
   props_().setProperty('U:' + uid, JSON.stringify(u));
   return u;
 }
@@ -98,21 +111,25 @@ function tick() {
     let u; try { u = JSON.parse(all[k]); } catch (e) { return; }
     const alert = u.next > 0 && u.next <= now;
     const sum = u.sumH === hour && u.sumLast !== today;
-    if (alert || sum) due.push({ uid: k.slice(2), alert: alert, sum: sum });
+    const auto = u.autoH === hour && u.autoLast !== today;
+    if (alert || sum || auto) due.push({ uid: k.slice(2), alert: alert, sum: sum, auto: auto });
   });
   const needSync = now - Number(all.LAST_SYNC || 0) >= SYNC_EVERY;
   const needPurge = all.LAST_PURGE !== today && hour >= PURGE_HOUR;
-  if (!due.length && !needSync && !needPurge) return;        // 대부분은 여기서 바로 끝나요
+  const needBackup = now - Number(all.LAST_BACKUP || 0) >= BACKUP_DAYS * 86400000 && hour >= PURGE_HOUR + 1;
+  if (!due.length && !needSync && !needPurge && !needBackup) return;        // 대부분은 여기서 바로 끝나요
 
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(10000)) return;                           // 웹앱이 일하는 중이면 다음 분에
   try {
     due.forEach(d => asUser_(d.uid, () => {
+      if (d.auto) safe_('기한 알림', () => processAuto_(now));
       if (d.alert) safe_('알림', () => processAlerts_(now));
       if (d.sum) safe_('요약', () => maybeSummary_(now));
     }));
     if (needSync) safe_('맞추기', () => fullSync_(now));
     if (needPurge) safe_('휴지통', () => purgeAll_(now));
+    if (needBackup) safe_('백업', () => backupAll_(now));
   } finally {
     lock.releaseLock();
   }
@@ -130,6 +147,7 @@ function fullSync_(now) {
     saveUser_(UID, { email: u.email });
     safe_('다음 알림', refreshNext_);
     safe_('요약 시각', refreshSummary_);
+    safe_('단축어 키', () => { const sc = getDoc_('meta/shortcut'); if (sc && sc.key) setShortcutKey_(sc.key); });
     safe_('남은 작업', processJobs_);
   }));
   return users.length;
@@ -152,6 +170,10 @@ function doPost(e) {
   let out;
   try {
     const req = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    if (!req.idToken && req.key) {
+      out = shortcutAdd_(req);
+      return ContentService.createTextOutput(JSON.stringify(out)).setMimeType(ContentService.MimeType.JSON);
+    }
     const who = verify_(req.idToken);
     const lock = LockService.getScriptLock();
     lock.waitLock(25000);
@@ -177,6 +199,7 @@ function handle_(who, req) {
   let next = u.next || 0;
   (req.at || []).forEach(t => { t = Number(t); if (t > 0 && (!next || t < next)) next = t; });
   if (next !== u.next) saveUser_(who.uid, { next: next });
+  if (req.shortcutKey) setShortcutKey_(req.shortcutKey);
   if (first || req.resync) refreshNext_();
   if (first || req.settings) refreshSummary_();
   u = getUser_(who.uid);
@@ -284,6 +307,9 @@ function settings_() {
   const st = getDoc_('meta/state') || {};
   const s = Object.assign({}, DEFAULT_SETTINGS, st.settings || {});
   s._lastSummary = st.lastSummary || '';
+  s._lastAuto = st.lastAuto || '';
+  s._cats = (st.cats && st.cats.length) ? st.cats : DEFAULT_CATS;
+  s._catCfg = st.catCfg || {};
   return s;
 }
 function userEmail_() {
@@ -293,34 +319,92 @@ function userEmail_() {
 
 /* ===== 1) 시간 알림 ===== */
 
-/** 가장 이른 알림 시각을 메모장에 적기 */
+/** 가장 이른 보낼 시각을 메모장에 적기 */
 function refreshNext_() {
-  const l = query_('items', { where: [['alertAt', 'GREATER_THAN_OR_EQUAL', 0]], orderBy: 'alertAt', limit: 1 });
-  saveUser_(UID, { next: l.length ? Number(l[0].alertAt) : 0 });
+  const l = query_('items', { where: [['nextAt', 'GREATER_THAN_OR_EQUAL', 0]], orderBy: 'nextAt', limit: 1 });
+  saveUser_(UID, { next: l.length ? Number(l[0].nextAt) : 0 });
 }
 
+function hm_(ms) { return Utilities.formatDate(new Date(ms), TZ, 'HH:mm'); }
+function preLabel_(min) {
+  return min % 1440 === 0 ? (min / 1440) + '일' : min % 60 === 0 ? (min / 60) + '시간' : min + '분';
+}
+/** 다시 알림 시각들 (기준 시각 뒤로 간격마다) */
+function nagTimes_(s, base, now) {
+  const every = Number(s.nagEvery) || 0, max = Number(s.nagMax) || 0;
+  const out = [];
+  for (let k = 1; every > 0 && k <= max; k++) { const t = base + k * every * 60000; if (t > now) out.push(t); }
+  return out;
+}
+function itemLink_(id) { return APP_URL + '#item=' + encodeURIComponent(id); }
+function notifyItem_(s, it, title, body) {
+  if (s.alPush) safe_('푸시', () => sendPush_(title, body, it.id, itemLink_(it.id)));
+  if (s.alTg) safe_('텔레그램', () => tgSend_('<b>' + esc_(title) + '</b>\n' + esc_(body) + '\n<a href="' + itemLink_(it.id) + '">열기</a>'));
+}
+
+/** 보낼 시각이 된 항목들: 미리 알림 / 정시 알림 / 다시 알림 */
 function processAlerts_(now) {
-  const due = query_('items', { where: [['alertAt', 'LESS_THAN_OR_EQUAL', now]], orderBy: 'alertAt', limit: 30 });
+  const due = query_('items', { where: [['nextAt', 'LESS_THAN_OR_EQUAL', now]], orderBy: 'nextAt', limit: 30 });
   if (due.length) {
     const s = settings_();
     due.forEach(it => {
-      if (it.done || it.deletedAt || it.archived) { patch_('items/' + it.id, { alertAt: null }); return; }
-      const title = '🔔 ' + it.text;
+      const q = (it.sendQ || []).map(Number).filter(t => t > 0).sort((a, b) => a - b);
+      if (!q.length && it.nextAt) q.push(Number(it.nextAt));
+      if (it.done || it.deletedAt || it.archived) {
+        patch_('items/' + it.id, { sendQ: [], nextAt: null, alertAt: null, autoAt: null });
+        return;
+      }
+      const past = q.filter(t => t <= now + 1000);
+      let rest = q.filter(t => t > now + 1000);
+      const t = past.length ? past[past.length - 1] : now;    // 밀린 게 여러 개면 가장 최근 것만
+      const main = Number(it.alertAt) || 0;
+      const base = main || Number(it.autoAt) || 0;
       const parts = [it.cat];
-      if (it.due) parts.push(dueLabel_(it.due));
       if (it.memo) parts.push(String(it.memo).slice(0, 80));
-      const body = parts.filter(Boolean).join(' · ');
-      if (s.alPush) safe_('푸시', () => sendPush_(title, body, it.id));
-      if (s.alTg) safe_('텔레그램', () => tgSend_('<b>' + esc_(title) + '</b>\n' + esc_(body)));
-      patch_('items/' + it.id, { alertAt: null, alertedAt: now });
+      if (main && t < main - 30000) {
+        // 미리 알림
+        const before = Math.round((main - t) / 60000);
+        notifyItem_(s, it, '⏰ ' + preLabel_(before) + ' 뒤: ' + it.text, [hm_(main)].concat(parts).filter(Boolean).join(' · '));
+      } else if (main && t <= main + 30000) {
+        // 정시 알림 → 다시 알림 예약
+        const p2 = parts.slice(); if (it.due) p2.splice(1, 0, dueLabel_(it.due));
+        notifyItem_(s, it, '🔔 ' + it.text, p2.filter(Boolean).join(' · '));
+        rest = rest.concat(nagTimes_(s, main, now)).filter((x, i, a) => a.indexOf(x) === i).sort((a, b) => a - b);
+      } else {
+        // 다시 알림 (아직 완료 안 함)
+        const what = main ? hm_(main) + ' 알림' : '오늘 기한';
+        notifyItem_(s, it, '🔁 아직 안 했어요: ' + it.text, [what].concat(parts).filter(Boolean).join(' · '));
+      }
+      const f = { sendQ: rest, nextAt: rest.length ? rest[0] : null, alertedAt: now };
+      if (!rest.length) { f.alertAt = null; f.autoAt = null; }
+      patch_('items/' + it.id, f);
     });
   }
   refreshNext_();
 }
 
+/** 기한 자동 알림: 알림 시각 없이 기한만 있는 오늘 항목 (카테고리 설정에서 켠 것만) */
+function processAuto_(now) {
+  const today = today_(now);
+  const s = settings_();
+  const anyAuto = s._cats.some(c => catCfgOf_(s._catCfg, c).auto);
+  saveUser_(UID, { autoH: anyAuto ? Number(s.autoHour) : -1, autoLast: s._lastAuto || '' });
+  if (!anyAuto || hour_(now) !== Number(s.autoHour) || s._lastAuto === today) return;
+  patch_('meta/state', { lastAuto: today });            // 먼저 표시해서 두 번 안 보내게
+  saveUser_(UID, { autoLast: today });
+  const list = query_('items', { where: [['due', 'EQUAL', today]] })
+    .filter(i => !i.done && !i.deletedAt && !i.archived && !i.alertAt && catCfgOf_(s._catCfg, i.cat).auto);
+  list.forEach(it => {
+    notifyItem_(s, it, '📅 오늘 기한: ' + it.text, [it.cat, it.memo ? String(it.memo).slice(0, 80) : ''].filter(Boolean).join(' · '));
+    const q = nagTimes_(s, now, now);
+    if (q.length) patch_('items/' + it.id, { autoAt: now, sendQ: q, nextAt: q[0] });
+  });
+  if (list.length) refreshNext_();
+}
+
 /* ===== 푸시 (FCM) ===== */
 
-function sendPush_(title, body, tag) {
+function sendPush_(title, body, tag, link) {
   const p = getDoc_('meta/push');
   const tokens = (p && p.tokens) || [];
   if (!tokens.length) return 0;
@@ -334,7 +418,7 @@ function sendPush_(title, body, tag) {
         notification: { title: title, body: body },
         webpush: {
           notification: { icon: APP_URL + 'icons/icon-192.png', tag: tag || undefined },
-          fcm_options: { link: APP_URL }
+          fcm_options: { link: link || APP_URL }
         }
       } })
     });
@@ -437,6 +521,7 @@ function runJob_(j, s) {
       break;
     }
     case 'tgConnect': tgConnect_(); break;
+    case 'backup': backupUser_(Date.now()); break;
     case 'test': {
       const c = j.channels || {};
       const title = '🔔 테스트 알림';
@@ -522,7 +607,9 @@ function removeEvent_(evId) {
 /** 요약 시각을 메모장에 적기 */
 function refreshSummary_() {
   const s = settings_();
-  saveUser_(UID, { sumH: s.mailEnabled ? Number(s.mailHour) : -1, sumLast: s._lastSummary || '' });
+  const anyAuto = s._cats.some(c => catCfgOf_(s._catCfg, c).auto);
+  saveUser_(UID, { sumH: s.mailEnabled ? Number(s.mailHour) : -1, sumLast: s._lastSummary || '',
+    autoH: anyAuto ? Number(s.autoHour) : -1, autoLast: s._lastAuto || '' });
 }
 
 function maybeSummary_(now) {
@@ -670,4 +757,191 @@ function preview_(url) {
     console.warn('미리보기 실패: ' + e);
     return null;
   }
+}
+
+/* ===== 시리·단축어로 추가 ===== */
+
+function keyHash_(key) {
+  return Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, 'todo-shortcut:' + key)).slice(0, 32);
+}
+/** 지금 사용자의 단축어 키 등록 (예전 키는 지움) */
+function setShortcutKey_(key) {
+  const kh = keyHash_(key);
+  const u = getUser_(UID) || {};
+  if (u.kh && u.kh !== kh) props_().deleteProperty('K:' + u.kh);
+  props_().setProperty('K:' + kh, UID);
+  saveUser_(UID, { kh: kh });
+}
+/** req: { key, text } → { ok, msg } (단축어가 msg 를 읽어줌) */
+function shortcutAdd_(req) {
+  const uid = props_().getProperty('K:' + keyHash_(String(req.key)));
+  if (!uid) return { ok: false, msg: '단축어 키가 맞지 않아요. 앱 설정에서 키를 다시 확인해 주세요.' };
+  const text = String(req.text || '').trim();
+  if (!text) return { ok: false, msg: '추가할 내용을 못 들었어요.' };
+  const lock = LockService.getScriptLock();
+  lock.waitLock(25000);
+  try {
+    return asUser_(uid, () => addQuick_(text));
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** 말 맨 앞이나 맨 뒤가 카테고리 이름이면 그 카테고리 (띄어쓰기, "에/로" 무시) */
+function pickCat_(raw, cats) {
+  const n = x => String(x).replace(/\s+/g, '').replace(/(에다가|에다|에|으로|로)$/, '');
+  const words = raw.trim().split(/\s+/);
+  for (let k = Math.min(2, words.length - 1); k >= 1; k--) {
+    const head = n(words.slice(0, k).join('')), tail = n(words.slice(-k).join(''));
+    for (let c = 0; c < cats.length; c++) {
+      const cn = n(cats[c]);
+      if (head === cn) return { cat: cats[c], text: words.slice(k).join(' ') };
+      if (tail === cn) return { cat: cats[c], text: words.slice(0, -k).join(' ') };
+    }
+  }
+  return { cat: '', text: raw.trim() };
+}
+
+function addQuick_(raw) {
+  const s = settings_();
+  const cats = s._cats;
+  const pc = pickCat_(raw, cats);
+  const cat = pc.cat || (cats.indexOf('할거') >= 0 ? '할거' : cats[0]);
+  const p = parseQuick_(pc.text);
+  const now = Date.now();
+  let due = p.due || '', alertAt = null;
+  if (p.time) {
+    due = p.due || today_(now);
+    alertAt = atTime_(due, p.time);
+    if (!p.due && alertAt <= now) { due = addDays_(due, 1); alertAt = atTime_(due, p.time); }
+    if (alertAt <= now) alertAt = null;
+  }
+  if (p.repeat && !due) due = today_(now);
+  const id = 'i' + now.toString(36) + Math.random().toString(36).slice(2, 8);
+  const it = { cat: cat, text: p.text, memo: '', done: false, created: now, doneAt: 0, due: due, alertAt: alertAt,
+    star: !!p.star, order: now, qty: p.qty !== undefined ? p.qty : '', price: p.price !== undefined ? p.price : '',
+    repeat: p.repeat || '', archived: false, subs: [], photos: [], eventId: '', actual: '', preview: null, deletedAt: 0,
+    pre: [], sendQ: alertAt ? [alertAt] : [], nextAt: alertAt, autoAt: null, by: 'shortcut' };
+  patch_('items/' + id, it);
+  if (alertAt) {
+    const u = getUser_(UID) || {};
+    if (!u.next || alertAt < u.next) saveUser_(UID, { next: alertAt });
+  }
+  const url = (p.text.match(/https?:\/\/[^\s<>"']+/) || [])[0];
+  if (url) safe_('미리보기', () => patch_('items/' + id, { preview: preview_(url) }));
+  if (s.calEnabled && due && catCfgOf_(s._catCfg, cat).due) safe_('캘린더', () => syncCal_(Object.assign({ id: id }, it), s));
+  let msg = cat + '에 ' + p.text + ' 추가했어요';
+  if (alertAt) msg += '. ' + dueLabel_(due) + ' ' + hm_(alertAt) + '에 알려드릴게요';
+  else if (due) msg += '. 기한은 ' + dueLabel_(due);
+  return { ok: true, msg: msg, cat: cat, text: p.text, due: due, alertAt: alertAt };
+}
+
+/* 앱의 빠른 입력 해석과 같은 규칙 (스크립트 시간대 = 서울) */
+const UNITS_ = '개|봉지|봉|병|팩|박스|상자|캔|장|권|켤레|묶음|롤|통|인분|마리|송이|판|단|포기|알|줄|벌|대|잔|봉투|kg|g|L|ml';
+const WD_ = ['일', '월', '화', '수', '목', '금', '토'];
+function pad2_(n) { return String(n).padStart(2, '0'); }
+function ymdLocal_(d) { return d.getFullYear() + '-' + pad2_(d.getMonth() + 1) + '-' + pad2_(d.getDate()); }
+function parseYmd_(s) { const p = s.split('-').map(Number); return new Date(p[0], p[1] - 1, p[2]); }
+function atTime_(dateStr, time) { const hm = time.split(':').map(Number); const d = parseYmd_(dateStr); d.setHours(hm[0], hm[1], 0, 0); return d.getTime(); }
+function parseQuick_(raw) {
+  let s = ' ' + raw + ' ';
+  const r = {};
+  const cut = re => { const m = s.match(re); if (m) s = s.replace(m[0], ' '); return m; };
+  const t = today_(), now = parseYmd_(t);
+  let m;
+  if ((m = cut(/\s(매일|매주|매월|매달|매년)(?=\s)/))) r.repeat = { 매일: 'daily', 매주: 'weekly', 매월: 'monthly', 매달: 'monthly', 매년: 'yearly' }[m[1]];
+  if ((m = cut(/\s(!+|중요)(?=\s)/)) || (m = cut(/!(?=\s)/))) r.star = true;
+  if ((m = cut(/\s(오전|오후|아침|낮|저녁|밤|새벽)?\s*(\d{1,2})\s*시\s*(?:(\d{1,2})\s*분|(반))?(?=\s)/))) {
+    let h = Number(m[2]); const mi = m[4] ? 30 : Number(m[3] || 0); const mer = m[1] || '';
+    if (/오후|저녁|밤/.test(mer) && h < 12) h += 12;
+    else if (/오전|아침|새벽/.test(mer) && h === 12) h = 0;
+    else if ((!mer || mer === '낮') && h >= 1 && h <= 6) h += 12;
+    if (h < 24 && mi < 60) r.time = pad2_(h) + ':' + pad2_(mi);
+  } else if ((m = cut(/\s(\d{1,2}):(\d{2})(?=\s)/))) {
+    const h = Number(m[1]), mi = Number(m[2]);
+    if (h < 24 && mi < 60) r.time = pad2_(h) + ':' + pad2_(mi);
+  }
+  if ((m = cut(/\s(오늘|내일|모레|글피)(?=\s)/))) r.due = addDays_(t, { 오늘: 0, 내일: 1, 모레: 2, 글피: 3 }[m[1]]);
+  else if ((m = cut(/\s(\d+)\s*일\s*(후|뒤)(?=\s)/))) r.due = addDays_(t, Number(m[1]));
+  else if ((m = cut(/\s(이번\s*주|다음\s*주|담주)?\s*([일월화수목금토])요일(?=\s)/))) {
+    const want = WD_.indexOf(m[2]);
+    if (m[1] && /다음|담/.test(m[1])) {
+      const mon = addDays_(t, -((now.getDay() + 6) % 7) + 7);
+      r.due = addDays_(mon, (want + 6) % 7);
+    } else {
+      r.due = addDays_(t, (want - now.getDay() + 7) % 7);
+    }
+  } else if ((m = cut(/\s(\d{1,2})\s*[\/.]\s*(\d{1,2})(?=\s)/)) || (m = cut(/\s(\d{1,2})\s*월\s*(\d{1,2})\s*일(?=\s)/))) {
+    let d = new Date(now.getFullYear(), Number(m[1]) - 1, Number(m[2]));
+    if (ymdLocal_(d) < t) d = new Date(now.getFullYear() + 1, Number(m[1]) - 1, Number(m[2]));
+    r.due = ymdLocal_(d);
+  } else if ((m = cut(/\s(\d{1,2})\s*일(?=\s)/))) {
+    let d = new Date(now.getFullYear(), now.getMonth(), Number(m[1]));
+    if (ymdLocal_(d) < t) d = new Date(now.getFullYear(), now.getMonth() + 1, Number(m[1]));
+    r.due = ymdLocal_(d);
+  }
+  if ((m = cut(/\s(\d+(?:\.\d+)?)\s*만\s*원?(?=\s)/))) r.price = Math.round(Number(m[1]) * 10000);
+  else if ((m = cut(/\s(\d+(?:\.\d+)?)\s*천\s*원?(?=\s)/))) r.price = Math.round(Number(m[1]) * 1000);
+  else if ((m = cut(/\s(\d[\d,]*)\s*원(?=\s)/))) r.price = Number(m[1].replace(/,/g, ''));
+  if ((m = cut(/\s[x×*]\s*(\d+)(?=\s)/i)) || (m = cut(new RegExp('\\s(\\d+)\\s*(' + UNITS_ + ')(?=\\s)')))) r.qty = Number(m[1]);
+  r.text = s.replace(/\s+/g, ' ').trim();
+  if (!r.text) return { text: raw.trim() };
+  return r;
+}
+
+/* ===== 자동 백업 (구글 시트) ===== */
+
+function backupAll_(now) {
+  props_().setProperty('LAST_BACKUP', String(now));
+  listUsers_().forEach(u => asUser_(u.uid, () => safe_('백업', () => backupUser_(now))));
+}
+function backupFolder_() {
+  const p = props_();
+  const id = p.getProperty('BACKUP_FOLDER');
+  if (id) { try { return DriveApp.getFolderById(id); } catch (e) {} }
+  const it = DriveApp.getFoldersByName(BACKUP_FOLDER);
+  const f = it.hasNext() ? it.next() : DriveApp.createFolder(BACKUP_FOLDER);
+  p.setProperty('BACKUP_FOLDER', f.getId());
+  return f;
+}
+function cell_(v) {
+  if (v === null || v === undefined) return '';
+  if (typeof v === 'string' && /^[=+\-@]/.test(v)) return "'" + v;   // 수식으로 바뀌지 않게
+  return v;
+}
+function when_(ms) { return ms ? Utilities.formatDate(new Date(Number(ms)), TZ, 'yyyy-MM-dd HH:mm') : ''; }
+function backupUser_(now) {
+  const u = getUser_(UID) || {};
+  const st = getDoc_('meta/state') || {};
+  const cats = (st.cats && st.cats.length) ? st.cats : DEFAULT_CATS;
+  const items = query_('items', {});
+  items.sort((a, b) => (cats.indexOf(a.cat) - cats.indexOf(b.cat)) || ((a.order || 0) - (b.order || 0)));
+  const who = String(u.email || 'me').split('@')[0];
+  const prefix = '할일 백업 ' + who + ' ';
+  const ss = SpreadsheetApp.create(prefix + Utilities.formatDate(new Date(now), TZ, 'yyyy-MM-dd HH:mm'));
+  const sh = ss.getSheets()[0];
+  sh.setName('항목');
+  const head = ['카테고리', '내용', '메모', '완료', '기한', '알림 시각', '중요', '수량', '가격', '반복', '체크리스트', '사진(드라이브)', '만든 날', '완료한 날', '휴지통', 'ID', '원본'];
+  const rows = items.map(i => {
+    const raw = Object.assign({}, i); delete raw._id;
+    return [i.cat, i.text, i.memo, i.done ? '완료' : '', i.due, when_(i.alertAt), i.star ? '★' : '', i.qty, i.price, i.repeat,
+      (i.subs || []).map(x => (x.d ? '☑ ' : '☐ ') + x.t).join('\n'),
+      (i.photos || []).filter(p => p.driveId).map(p => 'https://drive.google.com/file/d/' + p.driveId + '/view').join('\n'),
+      when_(i.created), when_(i.doneAt), i.deletedAt ? when_(i.deletedAt) : '', i.id, JSON.stringify(raw)].map(cell_);
+  });
+  sh.getRange(1, 1, rows.length + 1, head.length).setValues([head].concat(rows));
+  sh.setFrozenRows(1);
+  const sh2 = ss.insertSheet('카테고리·설정');
+  const cfgRows = [['카테고리', '설정(원본)']].concat(cats.map((c, k) => [cell_(c), k === 0 ? JSON.stringify({ cats: cats, catCfg: st.catCfg || {}, settings: st.settings || {} }) : '']));
+  sh2.getRange(1, 1, cfgRows.length, 2).setValues(cfgRows);
+  const folder = backupFolder_();
+  DriveApp.getFileById(ss.getId()).moveTo(folder);
+  patch_('meta/state', { backup: { at: now, url: ss.getUrl(), n: items.length } });
+  // 오래된 백업 정리 (사람마다 최근 BACKUP_KEEP 개)
+  const files = [];
+  const fit = folder.getFiles();
+  while (fit.hasNext()) { const f = fit.next(); if (f.getName().indexOf(prefix) === 0) files.push(f); }
+  files.sort((a, b) => b.getDateCreated().getTime() - a.getDateCreated().getTime());
+  files.slice(BACKUP_KEEP).forEach(f => { try { f.setTrashed(true); } catch (e) {} });
+  return ss.getUrl();
 }

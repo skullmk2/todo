@@ -3,7 +3,7 @@ import { initializeApp } from 'firebase/app';
 import { getMessaging, onBackgroundMessage } from 'firebase/messaging/sw';
 import { firebaseConfig } from './config.js';
 
-const CACHE = 'todo-shell-v1';
+const CACHE = 'todo-shell-v2';
 const SHELL = ['./', './index.html', './app.js', './fb.bundle.js', './vendor/Sortable.min.js', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png'];
 
 self.addEventListener('install', e => {
@@ -24,6 +24,25 @@ self.addEventListener('fetch', e => {
   }).catch(() => caches.match(req, { ignoreSearch: true }).then(r => r || caches.match('./index.html'))));
 });
 
+// 알림을 누르면: 앱 창이 있으면 그 창에서 항목을 열고, 없으면 항목 주소로 새로 열기
+// (Firebase SDK 보다 먼저 등록해서 우리가 처리)
+self.addEventListener('notificationclick', e => {
+  e.notification.close();
+  e.stopImmediatePropagation();
+  const d = e.notification.data || {};
+  const link = d.link || (d.FCM_MSG && d.FCM_MSG.fcmOptions && d.FCM_MSG.fcmOptions.link) || './';
+  const m = String(link).match(/#item=([^&]+)/);
+  const id = m ? decodeURIComponent(m[1]) : '';
+  e.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(list => {
+    for (const c of list) {
+      if ('focus' in c) {
+        return c.focus().then(w => { (w || c).postMessage({ type: 'open-item', id }); });
+      }
+    }
+    return self.clients.openWindow(link);
+  }));
+});
+
 const app = initializeApp(firebaseConfig);
 const messaging = getMessaging(app);
 // notification 이 담긴 메시지는 SDK 가 알림을 띄움. data 만 온 경우를 위해 직접 표시
@@ -32,12 +51,4 @@ onBackgroundMessage(messaging, payload => {
   const d = payload.data || {};
   if (!d.title) return;
   return self.registration.showNotification(d.title, { body: d.body || '', icon: './icons/icon-192.png', tag: d.tag || undefined, data: { link: d.link || './' } });
-});
-self.addEventListener('notificationclick', e => {
-  e.notification.close();
-  const link = (e.notification.data && (e.notification.data.link || (e.notification.data.FCM_MSG && e.notification.data.FCM_MSG.fcmOptions && e.notification.data.FCM_MSG.fcmOptions.link))) || './';
-  e.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(list => {
-    for (const c of list) { if ('focus' in c) return c.focus(); }
-    return self.clients.openWindow(link);
-  }));
 });

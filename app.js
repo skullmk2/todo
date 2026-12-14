@@ -16,6 +16,16 @@ let collapsed = {};           // 전체 탭에서 접은 카테고리
 const expanded = {};          // 체크리스트 펼친 항목
 let loaded = false;           // Firestore 첫 데이터 받았는지
 let tgState = null, pushState = null, workerState = { url: '', ok: null, error: '' };
+let catCfg = {};              // 카테고리별 칸·자동 알림 설정
+let scState = null, backupState = null;
+let openOnLoad = '';          // 푸시를 눌러 열었을 때 바로 열 항목
+const PRE_OPTS = [[5, '5분'], [10, '10분'], [30, '30분'], [60, '1시간'], [180, '3시간'], [1440, '1일']];
+const CAT_FIELDS = [['due', '기한·알림·반복'], ['price', '가격·수량'], ['subs', '체크리스트'], ['photo', '사진'], ['auto', '📅 자동 알림']];
+/** 카테고리별 설정 (작업 담당의 catCfgOf_ 와 같은 기본값) */
+function catCfgOf(name) {
+  const d = { price: name === '살거', due: true, subs: true, photo: true, auto: name !== '볼거' };
+  return Object.assign(d, catCfg[name] || {});
+}
 
 /* ---------- 유틸 ---------- */
 const $ = id => document.getElementById(id);
@@ -34,6 +44,7 @@ function norm(i) {
   i.subs = i.subs || []; i.photos = (i.photos || []).filter(p => p && typeof p === 'object');
   if (i.actual === undefined) i.actual = ''; i.preview = i.preview || null; i.deletedAt = i.deletedAt || 0;
   if (!i.alertAt) i.alertAt = null; if (i.qty === undefined) i.qty = ''; if (i.price === undefined) i.price = '';
+  i.pre = Array.isArray(i.pre) ? i.pre : [];
   return i;
 }
 /* 알림 시각 (ms) ↔ 화면 */
@@ -201,8 +212,9 @@ function saveCache() { try { localStorage.setItem(CACHE_KEY, JSON.stringify({ cu
 function loadCache() {
   try {
     const c = JSON.parse(localStorage.getItem(CACHE_KEY));
-    if (c) { cur = c.cur || cur; sortMode = c.sortMode || sortMode; allView = c.allView || allView; addCat = c.addCat || ''; collapsed = c.collapsed || {}; }
+    if (c) { sortMode = c.sortMode || sortMode; addCat = c.addCat || ''; collapsed = c.collapsed || {}; }
   } catch (e) {}
+  cur = ALL; allView = 'due';     // 앱을 열면 항상 전체(기한순)
 }
 
 /* ---------- Firebase ---------- */
@@ -281,6 +293,9 @@ function render() {
   const sel = $('addCatSel');
   sel.style.display = cur === ALL ? '' : 'none';
   if (cur === ALL) { sel.innerHTML = cats.map(c => `<option value="${esc(c)}">${esc(c)}에 추가</option>`).join(''); sel.value = addCat; }
+  const tc = catCfgOf(addTarget());
+  $('newQty').style.display = tc.price ? '' : 'none'; $('newPrice').style.display = tc.price ? '' : 'none';
+  $('newDue').style.display = tc.due ? '' : 'none';
   if (cur === ALL) { renderAll(); return; }
   $('allWrap').innerHTML = '';
 
@@ -373,7 +388,7 @@ function itemHtml(i, o) {
   if (o.catTag) chips.push(`<span class="chip">${esc(i.cat)}</span>`);
   if (!i.done) chips.push(dueChip(i.due));
   else if (i.due) chips.push(`<span class="chip">${md(i.due)}</span>`);
-  if (i.alertAt && !i.done) chips.push(`<span class="chip alert">🔔 ${alertLabel(i.alertAt)}</span>`);
+  if (i.alertAt && !i.done) chips.push(`<span class="chip alert">🔔 ${alertLabel(i.alertAt)}${i.pre.length ? ' · ' + preText(i.pre) : ''}</span>`);
   if (i.repeat) chips.push(`<span class="chip">↻ ${REPEAT_LABEL[i.repeat]}</span>`);
   if (has(i.qty)) chips.push(`<span class="chip">×${i.qty}</span>`);
   if (i.done && has(i.actual)) chips.push(`<span class="chip">지출 ${won(i.actual)}</span>`);
@@ -706,7 +721,23 @@ function onAddMulti() {
 }
 
 /* ---------- 수정 ---------- */
-let eCat = '', eSubs = [];
+let eCat = '', eSubs = [], ePre = [];
+function preText(pre) { return pre.slice().sort((a, b) => b - a).map(m => (PRE_OPTS.find(o => o[0] === m) || [0, m + '분'])[1]).join('·') + ' 전'; }
+function renderEPre() {
+  const on = !!$('eAlert').value;
+  $('ePreWrap').style.display = on ? '' : 'none';
+  $('ePre').innerHTML = PRE_OPTS.map(([m, l]) => `<button type="button" class="${ePre.indexOf(m) >= 0 ? 'on' : ''}" onclick="togglePre(${m})">${l} 전</button>`).join('');
+}
+function togglePre(m) { const k = ePre.indexOf(m); if (k >= 0) ePre.splice(k, 1); else ePre.push(m); renderEPre(); }
+/** 카테고리 설정에 따라 수정 화면 칸 보이기 */
+function applyEditFields() {
+  const c = catCfgOf(eCat), it = items.find(i => i.id === editingId) || {};
+  const show = (id, v) => { $(id).style.display = v ? '' : 'none'; };
+  // 이미 값이 들어 있는 칸은 꺼져 있어도 보여줌 (값을 잃지 않게)
+  show('eDueWrap', c.due || !!it.due); show('eRepeatWrap', c.due || !!it.repeat); show('eAlertWrap', c.due || !!it.alertAt);
+  show('eQtyWrap', c.price || has(it.qty)); show('ePriceWrap', c.price || has(it.price));
+  show('eSubsWrap', c.subs || (it.subs || []).length > 0); show('ePhotoWrap', c.photo || (it.photos || []).length > 0);
+}
 function openEdit(id) {
   const it = items.find(i => i.id === id); if (!it) return;
   editingId = id; eCat = it.cat; eSubs = clone(it.subs);
@@ -718,12 +749,14 @@ function openEdit(id) {
   $('eActual').value = has(it.actual) ? it.actual : '';
   $('eStar').checked = !!it.star;
   $('eAlert').value = toLocalInput(it.alertAt);
+  ePre = (it.pre || []).slice();
   $('eSubNew').value = '';
-  renderECat(); renderESubs(); renderEPhotos();
+  renderECat(); renderESubs(); renderEPhotos(); renderEPre();
   $('editDim').classList.add('show');
 }
 function renderECat() {
   $('eCat').innerHTML = cats.map((c, idx) => `<button class="btn ${c === eCat ? 'on' : ''}" onclick="eCat=cats[${idx}];renderECat()">${esc(c)}</button>`).join('');
+  applyEditFields();
 }
 function renderESubs() {
   $('eSubs').innerHTML = eSubs.map((s, k) => `<div class="esub">
@@ -751,8 +784,10 @@ function onSaveEdit() {
     fields.alertAt = na;
     if (na && !fields.due) fields.due = ymd(new Date(na));
   }
+  const np = na ? ePre.slice().sort((a, b) => b - a) : [];
+  if (JSON.stringify(np) !== JSON.stringify((it.pre || []).slice().sort((a, b) => b - a))) fields.pre = np;
   if (fields.repeat && !fields.due) fields.due = today();
-  const prev = {}; Object.keys(fields).forEach(k => { prev[k] = clone(it[k] === undefined ? (k === 'alertAt' ? null : '') : it[k]); });
+  const prev = {}; Object.keys(fields).forEach(k => { prev[k] = clone(it[k] === undefined ? (k === 'alertAt' ? null : k === 'pre' ? [] : '') : it[k]); });
   Object.assign(it, fields); saveCache(); render(); closeModal('editDim');
   const id = editingId;
   mutate('updateItem', id, fields).catch(() => {});
@@ -850,8 +885,17 @@ function renderCatList() {
       <button class="btn" onclick="onMoveCat(${idx}, -1)" ${idx === 0 ? 'disabled' : ''}>↑</button>
       <button class="btn" onclick="onMoveCat(${idx}, 1)" ${idx === cats.length - 1 ? 'disabled' : ''}>↓</button>
       <button class="btn danger" onclick="onDeleteCat(${idx})">삭제</button>
-    </div>`;
+    </div>
+    <div class="catopts">${CAT_FIELDS.map(([k, l]) => `<button type="button" class="${catCfgOf(c)[k] ? 'on' : ''}" onclick="onCatOpt(${idx}, '${k}')">${l}</button>`).join('')}</div>`;
   }).join('');
+}
+function onCatOpt(idx, k) {
+  const name = cats[idx];
+  const next = Object.assign({}, catCfg);
+  next[name] = Object.assign(catCfgOf(name), { [k]: !catCfgOf(name)[k] });
+  catCfg = next;
+  renderCatList(); render();
+  mutate('saveCatCfg', catCfg).catch(() => {});
 }
 function onAddCat(e) {
   e.preventDefault();
@@ -870,6 +914,7 @@ function onRenameCat(idx, input) {
   items.forEach(i => { if (i.cat === oldName) i.cat = name; });
   if (cur === oldName) cur = name;
   if (settings && settings.mailShopCat === oldName) settings.mailShopCat = name;
+  if (catCfg[oldName]) { catCfg[name] = catCfg[oldName]; delete catCfg[oldName]; }
   saveCache(); render(); renderCatList(); toast('이름을 바꿨어요');
   mutate('renameCategory', oldName, name).catch(() => {});
 }
@@ -1023,12 +1068,15 @@ function renderSpend() {
 
 /* ---------- 설정 ---------- */
 const DEFAULT_SETTINGS = { alPush: true, alTg: false, mailEnabled: false, mailHour: 7, chPush: true, chMail: false, chTg: false,
-  mailDue: true, mailSoon: true, mailStar: true, mailShop: false, mailShopCat: '살거', calEnabled: false };
+  mailDue: true, mailSoon: true, mailStar: true, mailShop: false, mailShopCat: '살거', calEnabled: false,
+  autoHour: 9, nagEvery: 30, nagMax: 1 };
 function hourLabel(h) { return (h < 12 ? '오전 ' : '오후 ') + (h % 12 === 0 ? 12 : h % 12) + '시'; }
 function curSettings() { return Object.assign({}, DEFAULT_SETTINGS, settings || {}); }
 function openSettings() {
   const s = curSettings();
   $('sHour').innerHTML = Array.from({ length: 24 }, (_, h) => `<option value="${h}">${hourLabel(h)}</option>`).join('');
+  $('sAutoHour').innerHTML = $('sHour').innerHTML;
+  $('sAutoHour').value = s.autoHour; $('sNagEvery').value = s.nagEvery; $('sNagMax').value = s.nagMax;
   $('sShopCat').innerHTML = cats.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
   $('sAlPush').checked = s.alPush; $('sAlTg').checked = s.alTg;
   $('sEnabled').checked = s.mailEnabled; $('sHour').value = s.mailHour;
@@ -1037,11 +1085,12 @@ function openSettings() {
   $('sShopCat').value = cats.indexOf(s.mailShopCat) >= 0 ? s.mailShopCat : cats[0];
   $('sCal').checked = s.calEnabled;
   $('sEmail').textContent = myEmail || '';
-  syncSetUI(); renderPushBox(); renderWorkerBox();
+  syncSetUI(); renderPushBox(); renderWorkerBox(); renderScBox(); renderBkBox();
   $('setDim').classList.add('show');
 }
 function syncSetUI() {
   $('sBox').classList.toggle('off', !$('sEnabled').checked);
+  $('sNagMax').style.display = $('sNagEvery').value === '0' ? 'none' : '';
   $('sShopWrap').style.display = $('sShop').checked ? '' : 'none';
   renderTgBox();
 }
@@ -1095,7 +1144,8 @@ function readSetUI() {
   return { alPush: $('sAlPush').checked, alTg: $('sAlTg').checked,
     mailEnabled: $('sEnabled').checked, mailHour: Number($('sHour').value), chPush: $('sChPush').checked, chMail: $('sChMail').checked, chTg: $('sChTg').checked,
     mailDue: $('sDue').checked, mailSoon: $('sSoon').checked, mailStar: $('sStar').checked, mailShop: $('sShop').checked,
-    mailShopCat: $('sShopCat').value, calEnabled: $('sCal').checked };
+    mailShopCat: $('sShopCat').value, calEnabled: $('sCal').checked,
+    autoHour: Number($('sAutoHour').value), nagEvery: Number($('sNagEvery').value), nagMax: Number($('sNagMax').value) };
 }
 function onSaveSettings() {
   const s = readSetUI();
@@ -1116,6 +1166,44 @@ function onTestMail() {
   if (!channels.push && !channels.tg && !channels.mail) { toast('받을 곳을 하나 이상 골라 주세요'); return; }
   mutate('sendTest', channels).then(() => toast('테스트 알림을 보내요')).catch(() => {});
 }
+function copyText(t) {
+  (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).then(() => toast('복사했어요')).catch(() => { prompt('아래를 길게 눌러 복사하세요', t); });
+}
+function renderScBox() {
+  const box = $('scBox'); if (!box) return;
+  if (!workerState.url) { box.innerHTML = `<p class="hint" style="margin:0">아래 작업 담당 주소를 먼저 넣어 주세요.</p>`; return; }
+  if (!scState || !scState.key) {
+    box.innerHTML = `<p class="hint" style="margin:0 0 8px">"시리야, 할일 추가" → "살거 우유", "병원 예약 내일 오후 3시"처럼 말로 추가해요. 카테고리 이름을 앞이나 뒤에 말하면 그 카테고리, 없으면 할거에 들어가요.</p>
+      <button class="btn sm primary" onclick="onMakeScKey()">단축어 키 만들기</button>`;
+    return;
+  }
+  box.innerHTML = `<div class="kv"><span class="hint" style="margin:0;width:52px">주소</span><code>${esc(workerState.url)}</code><button class="btn sm" onclick="copyText(workerState.url)">복사</button></div>
+    <div class="kv"><span class="hint" style="margin:0;width:52px">키</span><code>${esc(scState.key)}</code><button class="btn sm" onclick="copyText(scState.key)">복사</button></div>
+    <details style="margin-top:6px"><summary class="hint" style="margin:0;cursor:pointer">아이폰 단축어 만드는 법</summary>
+    <ol class="steps">
+      <li><b>단축어</b> 앱 → 오른쪽 위 <b>＋</b> → 맨 위 이름을 <b>할일 추가</b>로 (시리에게 이 이름으로 말해요)</li>
+      <li>동작 검색에 <b>받아쓰기</b> → <b>텍스트 받아쓰기</b> 추가</li>
+      <li>동작 검색에 <b>URL</b> → <b>URL 콘텐츠 가져오기</b> 추가 → URL 자리에 위 <b>주소</b> 붙여넣기</li>
+      <li>그 동작의 <b>＞</b>(펼치기) → 방법 <b>POST</b> → 요청 본문 <b>JSON</b> → 필드 2개 추가 (둘 다 텍스트)
+        <br>· 키 <b>key</b> / 값: 위 <b>키</b> 붙여넣기<br>· 키 <b>text</b> / 값: <b>받아쓴 텍스트</b> (변수 고르기)</li>
+      <li>동작 검색에 <b>사전</b> → <b>사전 값 가져오기</b> 추가 → 키에 <b>msg</b></li>
+      <li>동작 검색에 <b>결과 표시</b> 추가 (시리가 "우유 추가했어요"라고 읽어줘요)</li>
+      <li>완료 → "시리야, 할일 추가" 라고 말해 보세요</li>
+    </ol></details>
+    <p class="hint" style="margin:6px 0 0">키가 남에게 알려졌으면 <button class="link" onclick="onMakeScKey(true)">키 다시 만들기</button> (예전 키는 바로 안 돼요. 단축어의 key 값도 바꿔 주세요)</p>`;
+}
+async function onMakeScKey(again) {
+  if (again && !confirm('키를 다시 만들까요? 지금 단축어는 key 값을 바꾸기 전까지 안 돼요.')) return;
+  try { await FB.api.makeShortcutKey(); toast('단축어 키를 만들었어요'); } catch (e) { toast('실패: ' + friendlyErr(e)); }
+}
+function renderBkBox() {
+  const box = $('bkBox'); if (!box) return;
+  const b = backupState;
+  const last = b && b.at ? `마지막 백업 ${md(ymd(new Date(b.at)))} ${hhmm(b.at)} · ${b.n || 0}개 · <a href="${esc(b.url)}" target="_blank" rel="noopener">열기</a>` : '아직 백업 없음';
+  box.innerHTML = `<p class="hint" style="margin:0 0 6px">일주일에 한 번 구글 드라이브 '할일 백업' 폴더에 구글 시트로 저장해요 (최근 8개 보관, 휴지통 항목 포함).</p>
+    <p class="hint" style="margin:0">${last} · <button class="link" onclick="onBackupNow()" ${workerState.url ? '' : 'disabled'}>지금 백업</button></p>`;
+}
+function onBackupNow() { mutate('backupNow').then(() => toast('백업하고 있어요')).catch(() => {}); }
 function renderWorkerBox() {
   const box = $('workerBox'); if (!box) return;
   const w = workerState;
@@ -1234,19 +1322,25 @@ function boot() {
       onItems(list, meta) {
         items = list.map(norm); loaded = true; pendingWrites = meta.pending;
         setSync(); render(); refreshOpenModals();
+        if (openOnLoad) openItemFromPush(openOnLoad);
       },
       onState(st) {
         if (!st) return;
         if (st.cats && st.cats.length) cats = st.cats;
+        catCfg = st.catCfg || {};
+        backupState = st.backup || null;
+        if ($('setDim').classList.contains('show')) renderBkBox();
+        if ($('catDim').classList.contains('show')) renderCatList();
         settings = Object.assign({}, DEFAULT_SETTINGS, st.settings || {});
         render();
       },
       onTelegram(t) { tgState = t; if ($('setDim').classList.contains('show')) renderTgBox(); },
       onPush(p) { pushState = p; if ($('setDim').classList.contains('show')) renderPushBox(); },
+      onShortcut(sc) { scState = sc; if ($('setDim').classList.contains('show')) renderScBox(); },
       onWorker(w) {
         const wasBad = workerState.ok === false;
         workerState = w;
-        if ($('setDim').classList.contains('show')) renderWorkerBox();
+        if ($('setDim').classList.contains('show')) { renderWorkerBox(); renderScBox(); renderBkBox(); }
         if (w.ok === false && !wasBad) toast('작업 담당 연결 실패: ' + w.error);
       },
       onError(e) { toast('불러오기 실패: ' + friendlyErr(e)); }
@@ -1257,7 +1351,26 @@ function boot() {
     });
   });
 }
+/* ---------- 푸시를 눌러 열었을 때 그 항목 바로 열기 ---------- */
+function openItemFromPush(id) {
+  const it = items.find(i => i.id === id);
+  if (!it) { openOnLoad = id; return; }       // 아직 목록을 못 받았으면 받은 뒤에
+  openOnLoad = '';
+  ['setDim', 'catDim', 'recDim', 'snzDim', 'expDim'].forEach(d => { if ($(d)) closeModal(d); });
+  if (it.deletedAt) { toast('휴지통에 있는 항목이에요'); return; }
+  openEdit(id);
+}
+function readHash() {
+  const m = location.hash.match(/^#item=([^&]+)/);
+  if (!m) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  openItemFromPush(decodeURIComponent(m[1]));
+}
+window.addEventListener('hashchange', readHash);
+if (navigator.serviceWorker) navigator.serviceWorker.addEventListener('message', e => { if (e.data && e.data.type === 'open-item') openItemFromPush(e.data.id); });
+
 loadCache();
 render();
 setSync();
+readHash();
 if (window.FB) boot(); else window.addEventListener('fb-ready', boot, { once: true });

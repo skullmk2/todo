@@ -1,0 +1,8 @@
+{
+  "name": "todo-build",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "node build.mjs .." },
+  "dependencies": { "firebase": "13.5.0" },
+  "devDependencies": { "esbuild": "*" }
+}

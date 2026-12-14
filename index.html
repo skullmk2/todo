@@ -1,0 +1,518 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>할일 목록</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="할일">
+<meta name="theme-color" content="#f5f5f2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#161615" media="(prefers-color-scheme: dark)">
+<script src="vendor/Sortable.min.js"></script>
+<style>
+  :root {
+    --bg: #f5f5f2; --card: #ffffff; --text: #1d1d1b; --sub: #85847f; --line: #e6e5e0;
+    --accent: #2f6b4f; --accent-soft: #e3efe8; --danger: #c0392b; --danger-soft: #fbe9e7;
+    --star: #e0a100; --chip: #f0efea; --bar: #2f6b4f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #161615; --card: #22221f; --text: #ecebe6; --sub: #8f8e88; --line: #33332f;
+            --accent: #6fbf95; --accent-soft: #24352c; --danger: #ef7d6f; --danger-soft: #3a2422;
+            --star: #f2c14e; --chip: #2c2c29; --bar: #6fbf95; }
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", "Malgun Gothic", sans-serif;
+    font-size: 16px; }
+  .wrap { max-width: 560px; margin: 0 auto; padding: calc(14px + env(safe-area-inset-top)) 14px calc(110px + env(safe-area-inset-bottom)); }
+  /* 로그인 */
+  .login { position: fixed; inset: 0; background: var(--bg); z-index: 30; display: none; align-items: center; justify-content: center; padding: 24px; }
+  .login.show { display: flex; }
+  .login .box2 { width: 100%; max-width: 360px; }
+  .login h1 { font-size: 24px; margin: 0 0 6px; }
+  .login p { color: var(--sub); font-size: 14px; margin: 0 0 20px; }
+  .login input { width: 100%; border: 1px solid var(--line); background: var(--card); color: var(--text); border-radius: 12px;
+    padding: 13px 12px; font-size: 16px; font-family: inherit; margin-bottom: 10px; }
+  .login .btn { width: 100%; padding: 13px; font-size: 16px; }
+  .login .err { color: var(--danger); font-size: 13px; min-height: 18px; margin: 4px 2px 10px; }
+  .loading { text-align: center; color: var(--sub); padding: 40px 0; font-size: 14px; }
+  .thumb .badge { position: absolute; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,.55); color: #fff; font-size: 10px; padding: 2px 3px; text-align: center; }
+  .chip.alert { background: #fff4d6; color: #9a6b00; }
+  @media (prefers-color-scheme: dark) { .chip.alert { background: #3a3220; color: #f2c14e; } }
+  svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; vertical-align: middle; }
+
+  header { display: flex; align-items: center; gap: 6px; margin: 4px 2px 14px; }
+  h1 { font-size: 21px; margin: 0; letter-spacing: -0.3px; flex: 1; min-width: 0; white-space: nowrap; }
+  .sync { display: block; font-size: 11px; color: var(--sub); font-weight: 400; letter-spacing: 0; overflow: hidden; text-overflow: ellipsis; }
+  .sync:empty { display: none; }
+  header .btn { white-space: nowrap; flex: none; }
+  .btn { border: 1px solid var(--line); background: var(--card); color: var(--text); border-radius: 10px;
+    padding: 8px 12px; font-size: 14px; cursor: pointer; font-family: inherit; }
+  .btn.icon { padding: 7px 9px; color: var(--sub); }
+  .btn.icon.on { color: var(--accent); border-color: var(--accent); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.danger { color: var(--danger); }
+  .btn.sm { padding: 5px 9px; font-size: 13px; }
+  .btn:active { opacity: .7; }
+  .btn:disabled { opacity: .3; cursor: default; }
+
+  .search { display: none; margin-bottom: 12px; }
+  .search.show { display: block; }
+  .search input { width: 100%; border: 1px solid var(--line); background: var(--card); color: var(--text);
+    border-radius: 12px; padding: 11px 12px; font-size: 16px; font-family: inherit; outline: none; }
+
+  .tabbar { display: flex; align-items: stretch; background: var(--card); padding: 5px; border-radius: 14px;
+    border: 1px solid var(--line); margin-bottom: 12px; }
+  .tabs { flex: 1; min-width: 0; display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tab { flex: 1 0 auto; min-width: 72px; border: 0; background: transparent; color: var(--sub); padding: 10px 12px;
+    border-radius: 10px; font-size: 15px; font-weight: 600; cursor: pointer; font-family: inherit; white-space: nowrap; }
+  .tab .n { font-size: 12px; font-weight: 500; margin-left: 3px; }
+  .tab.on { background: var(--accent-soft); color: var(--accent); }
+  .tab.plus { flex: 0 0 auto; min-width: 44px; font-size: 18px; font-weight: 500; margin-left: 4px;
+    border-left: 1px solid var(--line); border-radius: 0 10px 10px 0; }
+
+  .add { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 10px; margin-bottom: 10px; }
+  .add .row { display: flex; gap: 8px; align-items: center; }
+  .add input { flex: 1; min-width: 0; border: 0; background: transparent; color: var(--text); font-size: 16px;
+    padding: 8px 4px; outline: none; font-family: inherit; }
+  .parsed { display: none; flex-wrap: wrap; gap: 5px; padding: 2px 4px 6px; }
+  .parsed.show { display: flex; }
+  .pchip { font-size: 12px; padding: 2px 4px 2px 8px; border-radius: 6px; background: var(--accent-soft); color: var(--accent);
+    display: inline-flex; align-items: center; gap: 2px; }
+  .pchip button { border: 0; background: none; color: inherit; cursor: pointer; font-size: 13px; padding: 0 3px; opacity: .7; }
+  .add .sep { border-top: 1px solid var(--line); margin-top: 4px; padding-top: 4px; }
+  .add .sep input { font-size: 14px; }
+  .add .opts { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 6px; }
+  .add .opts input[type=date], .add .opts input[type=number], .add .opts select {
+    flex: 0 1 auto; width: auto; border: 1px solid var(--line); background: var(--bg); border-radius: 8px;
+    padding: 5px 8px; font-size: 13px; color: var(--text); font-family: inherit; }
+  .add .opts input[type=number] { width: 84px; }
+  .add .more { display: none; width: 100%; gap: 6px; flex-wrap: wrap; }
+  .add .more.show { display: flex; }
+  .toggle { border: 1px solid var(--line); background: var(--bg); color: var(--sub); border-radius: 8px; padding: 5px 9px;
+    font-size: 13px; cursor: pointer; font-family: inherit; }
+  .toggle.on { color: var(--star); border-color: var(--star); }
+  .hintline { font-size: 12px; color: var(--sub); margin: 6px 4px 0; }
+
+  .toolbar { display: flex; justify-content: space-between; align-items: center; margin: 0 2px 8px; min-height: 30px; gap: 8px; }
+  .total { font-size: 14px; color: var(--sub); }
+  .total b { color: var(--text); }
+  .sortSeg { display: inline-flex; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; flex: none; }
+  .sortSeg button { border: 0; background: var(--card); color: var(--sub); font-size: 12px; padding: 5px 9px; cursor: pointer; font-family: inherit; }
+  .sortSeg button.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+  ul { list-style: none; margin: 0; padding: 0; }
+  .list { background: var(--card); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+  .item { display: flex; align-items: flex-start; gap: 10px; padding: 12px 12px 12px 10px; border-top: 1px solid var(--line); background: var(--card); }
+  .item:first-child { border-top: 0; }
+  .handle { flex: none; color: var(--sub); opacity: .45; cursor: grab; padding: 2px 0; touch-action: none; margin-right: -4px; }
+  .handle svg { width: 16px; height: 16px; }
+  .sortable-ghost { opacity: .35; }
+  .chk { flex: none; width: 22px; height: 22px; border-radius: 50%; border: 2px solid var(--sub);
+    background: transparent; cursor: pointer; margin-top: 1px; padding: 0; position: relative; }
+  .item.done .chk { background: var(--accent); border-color: var(--accent); }
+  .item.done .chk::after, .sub.d .schk::after { content: ""; position: absolute; left: 6px; top: 2px; width: 5px; height: 10px;
+    border: solid #fff; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+  .body { flex: 1; min-width: 0; cursor: pointer; }
+  .t { font-size: 16px; line-height: 1.4; word-break: break-all; }
+  .meta { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
+  .chip { font-size: 12px; padding: 1px 7px; border-radius: 6px; background: var(--chip); color: var(--sub); white-space: nowrap; }
+  button.chip { border: 0; cursor: pointer; font-family: inherit; }
+  .chip.over { background: var(--danger-soft); color: var(--danger); font-weight: 600; }
+  .chip.today { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .m { font-size: 13px; color: var(--sub); margin-top: 4px; white-space: pre-wrap; word-break: break-all; }
+  .m a, .t a { color: var(--accent); }
+  .item.done .t { color: var(--sub); text-decoration: line-through; }
+  .starBtn { flex: none; border: 0; background: none; color: var(--line); cursor: pointer; padding: 1px 2px; }
+  .starBtn.on { color: var(--star); }
+  .starBtn.on svg { fill: currentColor; }
+  .subs { margin-top: 6px; }
+  .sub { display: flex; align-items: center; gap: 8px; padding: 4px 0; font-size: 14px; }
+  .schk { flex: none; width: 18px; height: 18px; border-radius: 5px; border: 2px solid var(--sub); background: transparent; position: relative; cursor: pointer; padding: 0; }
+  .sub.d .schk { background: var(--accent); border-color: var(--accent); }
+  .sub.d .schk::after { left: 4px; top: 0; width: 4px; height: 9px; }
+  .sub.d span { color: var(--sub); text-decoration: line-through; }
+  .empty { text-align: center; color: var(--sub); padding: 34px 0; font-size: 14px; }
+
+  .doneHead { display: flex; justify-content: space-between; align-items: center; margin: 18px 2px 8px; }
+  button.link { border: 0; background: none; color: var(--sub); font-size: 14px; cursor: pointer; padding: 4px 0; font-family: inherit; }
+  button.link.accent { color: var(--accent); }
+  .secTitle { font-size: 13px; color: var(--sub); margin: 16px 4px 6px; }
+  .grpHead { display: flex; align-items: center; gap: 6px; width: 100%; border: 0; background: none; color: var(--text);
+    font-size: 15px; font-weight: 700; padding: 14px 4px 7px; cursor: pointer; font-family: inherit; text-align: left; }
+  .grpHead:first-child { padding-top: 2px; }
+  .grpHead .n { font-size: 12px; font-weight: 500; color: var(--sub); }
+  .grpHead .arw { color: var(--sub); font-size: 12px; width: 12px; }
+  .grpHead.over { color: var(--danger); }
+  #addCatSel { border: 1px solid var(--accent); background: var(--accent-soft); color: var(--accent); border-radius: 8px;
+    padding: 5px 8px; font-size: 13px; font-weight: 600; font-family: inherit; }
+
+  /* 모달 */
+  .dim { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: none; align-items: flex-end; justify-content: center; z-index: 10; }
+  .dim.show { display: flex; }
+  .sheet { background: var(--card); width: 100%; max-width: 560px; border-radius: 18px 18px 0 0; padding: 18px 16px 24px; max-height: 90vh; overflow: auto; }
+  @media (min-width: 700px) { .dim { align-items: center; } .sheet { border-radius: 18px; } }
+  .sheet h2 { font-size: 17px; margin: 0 0 14px; }
+  .sheet h3 { font-size: 14px; margin: 18px 0 8px; color: var(--sub); font-weight: 600; }
+  .field { margin-bottom: 12px; }
+  .field > label { display: block; font-size: 13px; color: var(--sub); margin-bottom: 5px; }
+  .field input:not([type=checkbox]), .field textarea, .field select { width: 100%; border: 1px solid var(--line); background: var(--bg);
+    color: var(--text); border-radius: 10px; padding: 10px; font-size: 16px; font-family: inherit; }
+  .field textarea { resize: vertical; min-height: 64px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .inline { display: flex; gap: 6px; align-items: center; }
+  .inline input { flex: 1; min-width: 0; }
+  .seg { display: flex; gap: 6px; flex-wrap: wrap; }
+  .seg button { flex: 1; }
+  .seg button.on { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); font-weight: 600; }
+  .actions { display: flex; gap: 8px; margin-top: 16px; }
+  .actions .btn { flex: 1; padding: 12px; font-size: 15px; text-align: center; text-decoration: none; }
+  .opt { display: flex; align-items: center; gap: 8px; font-size: 15px; margin: 8px 0; cursor: pointer; }
+  .opt input { width: 18px; height: 18px; accent-color: var(--accent); flex: none; }
+  .hint { font-size: 12px; color: var(--sub); margin: 6px 2px 0; line-height: 1.55; }
+  .box { border: 1px solid var(--line); border-radius: 12px; padding: 6px 12px 10px; }
+  .box.off { opacity: .45; pointer-events: none; }
+  .ok { color: var(--accent); font-weight: 600; }
+
+  .esub { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .esub input[type=text] { flex: 1; min-width: 0; border: 1px solid var(--line); background: var(--bg); color: var(--text);
+    border-radius: 8px; padding: 7px 9px; font-size: 15px; font-family: inherit; }
+  .esub input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--accent); }
+  .xbtn { border: 0; background: none; color: var(--sub); font-size: 18px; cursor: pointer; padding: 0 4px; }
+
+  .thumbs { display: flex; gap: 8px; flex-wrap: wrap; }
+  .thumb { position: relative; width: 76px; height: 76px; border-radius: 10px; overflow: hidden; background: var(--chip);
+    display: flex; align-items: center; justify-content: center; color: var(--sub); font-size: 12px; cursor: pointer; }
+  .thumb img { width: 100%; height: 100%; object-fit: cover; }
+  .thumb .x { position: absolute; top: 3px; right: 3px; width: 22px; height: 22px; border-radius: 50%; border: 0;
+    background: rgba(0,0,0,.55); color: #fff; font-size: 13px; cursor: pointer; line-height: 22px; padding: 0; }
+  .thumb.addp { border: 1.5px dashed var(--line); background: transparent; font-size: 24px; }
+  .viewer { background: #000; }
+  .viewer img { max-width: 100%; max-height: 80vh; display: block; margin: 0 auto; }
+
+  .catRow { display: flex; gap: 6px; align-items: center; margin-bottom: 8px; }
+  .catRow input { flex: 1; min-width: 0; border: 1px solid var(--line); background: var(--bg); color: var(--text);
+    border-radius: 10px; padding: 9px 10px; font-size: 16px; font-family: inherit; }
+  .catRow .btn { padding: 8px 10px; }
+  .catRow .cnt { font-size: 12px; color: var(--sub); width: 34px; text-align: right; flex: none; }
+
+  .hist .day { font-size: 13px; color: var(--sub); margin: 14px 2px 6px; font-weight: 600; }
+  .hist .row { display: flex; align-items: center; gap: 8px; padding: 9px 2px; border-top: 1px solid var(--line); }
+  .hist .row .tx { flex: 1; min-width: 0; font-size: 15px; word-break: break-all; }
+  .hist .row .tx small { color: var(--sub); margin-left: 4px; }
+  .hist .row .amt { font-size: 14px; white-space: nowrap; }
+
+  .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; }
+  .card { background: var(--bg); border-radius: 12px; padding: 12px; }
+  .card .k { font-size: 12px; color: var(--sub); }
+  .card .v { font-size: 22px; font-weight: 700; margin-top: 4px; }
+  .vbars { display: flex; align-items: flex-end; gap: 6px; height: 120px; padding-top: 18px; }
+  .vbar { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; gap: 4px; }
+  .vbar .b { width: 100%; max-width: 34px; background: var(--bar); border-radius: 5px 5px 2px 2px; min-height: 2px; }
+  .vbar .n { font-size: 11px; color: var(--sub); }
+  .vbar .l { font-size: 11px; color: var(--sub); white-space: nowrap; }
+  .hbar { display: flex; align-items: center; gap: 8px; margin: 7px 0; font-size: 14px; }
+  .hbar .name { width: 64px; flex: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hbar .track { flex: 1; height: 10px; background: var(--chip); border-radius: 5px; overflow: hidden; }
+  .hbar .fill { height: 100%; background: var(--bar); border-radius: 5px; }
+  .hbar .val { width: 82px; text-align: right; color: var(--sub); font-size: 13px; flex: none; }
+  .monthNav { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; }
+  .monthNav b { font-size: 16px; }
+  .big { font-size: 26px; font-weight: 700; margin: 10px 0 2px; }
+
+  /* 되돌리기 바 (닫거나 다음 동작 전까지 유지) */
+  .undobar { position: fixed; left: 50%; bottom: calc(14px + env(safe-area-inset-bottom)); transform: translateX(-50%); width: calc(100% - 24px); max-width: 536px;
+    background: #2b2b29; color: #fff; border-radius: 14px; padding: 10px 10px 10px 14px; display: none; align-items: center; gap: 8px;
+    z-index: 9; box-shadow: 0 6px 20px rgba(0,0,0,.18); font-size: 14px; }
+  .undobar.show { display: flex; }
+  .undobar .msg { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .undobar .amt, .undobar button { flex: none; }
+  .undobar .amt { display: flex; align-items: center; gap: 4px; color: #ccc; font-size: 13px; }
+  .undobar .amt input { width: 74px; border: 0; border-radius: 7px; padding: 5px 7px; font-size: 14px; text-align: right; font-family: inherit; }
+  .undobar button { border: 0; background: none; color: #8fd6ad; font-size: 14px; font-weight: 600; cursor: pointer; padding: 5px 6px; font-family: inherit; }
+  .undobar button.close { color: #aaa; font-weight: 400; font-size: 18px; padding: 0 4px; }
+
+  /* 링크 미리보기 */
+  .pv { display: flex; gap: 10px; align-items: center; margin-top: 8px; padding: 6px; border: 1px solid var(--line); border-radius: 10px;
+    text-decoration: none; color: var(--text); background: var(--bg); max-width: 100%; }
+  .pv img { width: 72px; height: 48px; object-fit: cover; border-radius: 6px; flex: none; background: var(--chip); }
+  .pv .pt { font-size: 13px; line-height: 1.35; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; word-break: break-all; }
+  .pv .ps { font-size: 11px; color: var(--sub); margin-top: 2px; }
+  .item.done .pv { opacity: .6; }
+  /* 자주 쓰는 항목 */
+  .sugg { display: none; gap: 6px; overflow-x: auto; scrollbar-width: none; margin: 0 0 10px; padding: 0 2px; }
+  .sugg::-webkit-scrollbar { display: none; }
+  .sugg.show { display: flex; }
+  .sugg .lbl { font-size: 12px; color: var(--sub); align-self: center; white-space: nowrap; }
+  .sugg button { flex: none; border: 1px dashed var(--line); background: var(--card); color: var(--text); border-radius: 16px;
+    padding: 6px 11px; font-size: 13px; cursor: pointer; font-family: inherit; white-space: nowrap; }
+  .sugg button small { color: var(--sub); margin-left: 3px; }
+  /* 미루기 */
+  .item .body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; touch-action: pan-y; }
+  .item.swiping { transition: none; }
+  .item.pressing { background: var(--accent-soft); }
+  .snz { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .snz button { border: 1px solid var(--line); background: var(--bg); color: var(--text); border-radius: 12px; padding: 12px 10px;
+    font-size: 15px; cursor: pointer; font-family: inherit; text-align: left; }
+  .snz button small { display: block; color: var(--sub); font-size: 12px; margin-top: 2px; }
+  .snz button:active { opacity: .7; }
+  .trash .row .tx small { display: block; margin: 2px 0 0; }
+
+  .toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #333; color: #fff;
+    padding: 10px 16px; border-radius: 20px; font-size: 14px; opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 20; white-space: nowrap; }
+  .toast.show { opacity: .95; }
+  body.hasUndo .toast { bottom: 84px; }
+</style>
+</head>
+<body>
+<div class="login" id="loginDim">
+  <form class="box2" onsubmit="onLogin(event)">
+    <h1>할일 목록</h1>
+    <p>처음 한 번만 로그인하면 이 기기에서는 계속 로그인돼요.</p>
+    <input type="email" id="lgEmail" placeholder="이메일" autocomplete="username" required>
+    <input type="password" id="lgPw" placeholder="비밀번호" autocomplete="current-password" required>
+    <div class="err" id="lgErr"></div>
+    <button class="btn primary" id="lgBtn" type="submit">로그인</button>
+    <p style="margin-top:14px;text-align:center"><button type="button" class="link" onclick="onResetPw()">비밀번호 재설정 메일 받기</button></p>
+  </form>
+</div>
+
+<div class="wrap">
+  <header>
+    <h1>할일 목록<span class="sync" id="sync"></span></h1>
+    <button class="btn icon" id="searchBtn" onclick="toggleSearch()" aria-label="검색">
+      <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></button>
+    <button class="btn icon" onclick="openRec('done')" aria-label="기록·통계">
+      <svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg></button>
+    <button class="btn icon" onclick="openSettings()" aria-label="설정">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
+    <button class="btn" onclick="openExport()">내보내기</button>
+  </header>
+
+  <div class="search" id="searchWrap"><input id="q" placeholder="전체 카테고리에서 검색" autocomplete="off" oninput="render()"></div>
+
+  <div id="main">
+    <div class="tabbar">
+      <div class="tabs" id="tabs"></div>
+      <button class="tab plus" onclick="openCats()" aria-label="카테고리 관리">＋</button>
+    </div>
+
+    <form class="add" onsubmit="onAdd(event)">
+      <div class="row">
+        <input id="newText" placeholder="추가할 항목" autocomplete="off" enterkeyhint="done" oninput="onQuickInput()" onpaste="onQuickPaste(event)">
+        <button class="btn primary" type="submit">추가</button>
+      </div>
+      <div class="parsed" id="parsed"></div>
+      <div class="sep"><input id="newMemo" placeholder="메모 · 링크 (선택)" autocomplete="off"></div>
+      <div class="opts">
+        <select id="addCatSel" onchange="addCat=this.value;saveCache();render()" aria-label="추가할 카테고리" style="display:none"></select>
+        <input type="date" id="newDue" aria-label="기한">
+        <button type="button" class="toggle" id="newStar" onclick="this.classList.toggle('on')">★ 중요</button>
+        <button type="button" class="toggle" id="moreBtn" onclick="toggleMore()">상세 ▾</button>
+        <button type="button" class="toggle" onclick="openMulti('')">≡ 여러 개</button>
+        <div class="more" id="more">
+          <input type="number" id="newQty" placeholder="수량" min="0" inputmode="numeric">
+          <input type="number" id="newPrice" placeholder="가격(원)" min="0" inputmode="numeric" style="width:110px">
+          <select id="newRepeat">
+            <option value="">반복 없음</option><option value="daily">매일</option><option value="weekly">매주</option>
+            <option value="monthly">매월</option><option value="yearly">매년</option>
+          </select>
+        </div>
+      </div>
+      <div class="hintline">예: <b>우유 2개 3000원 내일</b> · <b>병원 내일 오후 3시</b> · <b>분리수거 매주 화요일 8시</b> · <b>보고서 11/25 !</b></div>
+    </form>
+
+    <div class="sugg" id="sugg"></div>
+
+    <div class="toolbar">
+      <div class="total" id="total"></div>
+      <div class="sortSeg" id="sortSeg"></div>
+    </div>
+
+    <ul class="list" id="list"></ul>
+    <div id="allWrap"></div>
+    <div id="doneWrap"></div>
+  </div>
+
+  <div id="results" style="display:none"></div>
+</div>
+
+<!-- 항목 수정 -->
+<div class="dim" id="editDim" onclick="if(event.target===this)closeModal('editDim')">
+  <div class="sheet">
+    <h2>항목 수정</h2>
+    <div class="field"><label>내용</label><input id="eText"></div>
+    <div class="field"><label>메모 · 링크</label><textarea id="eMemo"></textarea></div>
+    <div class="grid2">
+      <div class="field"><label>기한</label><div class="inline"><input type="date" id="eDue"><button class="btn sm" onclick="$('eDue').value=''">지우기</button></div>
+        <button class="link accent" style="font-size:13px;padding:6px 0 0" onclick="closeModal('editDim');openSnooze(editingId)">⏰ 미루기</button></div>
+      <div class="field"><label>반복</label>
+        <select id="eRepeat"><option value="">반복 없음</option><option value="daily">매일</option><option value="weekly">매주</option><option value="monthly">매월</option><option value="yearly">매년</option></select></div>
+      <div class="field"><label>수량</label><input type="number" id="eQty" min="0" inputmode="numeric"></div>
+      <div class="field"><label>가격 (1개당, 원)</label><input type="number" id="ePrice" min="0" inputmode="numeric"></div>
+    </div>
+    <div class="field"><label>🔔 알림 시각</label>
+      <div class="inline"><input type="datetime-local" id="eAlert"><button class="btn sm" onclick="$('eAlert').value=''">지우기</button></div></div>
+    <div class="field" id="eActualWrap"><label>실제 쓴 금액 (원)</label><input type="number" id="eActual" min="0" inputmode="numeric"></div>
+    <label class="opt"><input type="checkbox" id="eStar"> ★ 중요 (맨 위에 고정)</label>
+
+    <h3>체크리스트</h3>
+    <div id="eSubs"></div>
+    <form class="inline" onsubmit="onAddSub(event)"><input id="eSubNew" placeholder="세부 할일 추가" autocomplete="off" style="border:1px solid var(--line);background:var(--bg);color:var(--text);border-radius:8px;padding:8px 9px;font-size:15px;font-family:inherit"><button class="btn sm" type="submit">추가</button></form>
+
+    <h3>사진</h3>
+    <div class="thumbs" id="ePhotos"></div>
+    <input type="file" id="photoInput" accept="image/*" multiple style="display:none" onchange="onPickPhotos(this)">
+
+    <h3>카테고리</h3>
+    <div class="seg" id="eCat"></div>
+    <p class="hint">반복을 켜면 완료할 때마다 다음 회차가 자동으로 생겨요. 기한이 없으면 오늘을 기준으로 해요. 사진은 바로 저장되고, 1분 안에 구글 드라이브로 옮겨져요. 사진을 누르면 드라이브에서 원본이 열려요.</p>
+    <div class="actions">
+      <button class="btn danger" onclick="onDelete()">삭제</button>
+      <button class="btn" onclick="closeModal('editDim')">취소</button>
+      <button class="btn primary" onclick="onSaveEdit()">저장</button>
+    </div>
+  </div>
+</div>
+
+<!-- 미루기 -->
+<div class="dim" id="snzDim" onclick="if(event.target===this)closeModal('snzDim')">
+  <div class="sheet">
+    <h2 id="snzTitle">미루기</h2>
+    <div class="snz" id="snzOpts"></div>
+    <div class="field" style="margin-top:12px"><label>날짜 직접 고르기</label>
+      <div class="inline"><input type="date" id="snzDate"><button class="btn primary" onclick="applySnooze($('snzDate').value)">적용</button></div></div>
+    <div class="actions"><button class="btn" onclick="closeModal('snzDim')">닫기</button></div>
+  </div>
+</div>
+
+<!-- 사진 크게 보기 -->
+<div class="dim" id="viewDim" onclick="closeModal('viewDim')">
+  <div class="sheet viewer"><img id="viewImg" alt=""></div>
+</div>
+
+<!-- 여러 개 추가 -->
+<div class="dim" id="multiDim" onclick="if(event.target===this)closeModal('multiDim')">
+  <div class="sheet">
+    <h2>여러 개 추가</h2>
+    <div class="field"><label>카테고리</label><div class="seg" id="mCat"></div></div>
+    <div class="field"><label>한 줄에 하나씩 (빠른 입력 문법도 돼요)</label>
+      <textarea id="mText" rows="8" placeholder="우유 2개&#10;계란 1판 7000원&#10;휴지" oninput="renderMultiPreview()"></textarea></div>
+    <div id="mPreview" class="hint"></div>
+    <div class="actions">
+      <button class="btn" onclick="closeModal('multiDim')">취소</button>
+      <button class="btn primary" id="mAddBtn" onclick="onAddMulti()">추가</button>
+    </div>
+  </div>
+</div>
+
+<!-- 내보내기 -->
+<div class="dim" id="expDim" onclick="if(event.target===this)closeModal('expDim')">
+  <div class="sheet">
+    <h2>내보내기</h2>
+    <div class="field"><label>범위</label><div class="seg" id="expScope"></div></div>
+    <label class="opt"><input type="checkbox" id="expMemo" checked onchange="buildExport()"> 메모 포함</label>
+    <label class="opt"><input type="checkbox" id="expDue" checked onchange="buildExport()"> 기한 포함</label>
+    <label class="opt"><input type="checkbox" id="expPrice" checked onchange="buildExport()"> 수량 · 가격 포함</label>
+    <label class="opt"><input type="checkbox" id="expSubs" checked onchange="buildExport()"> 체크리스트 포함</label>
+    <div class="field"><label>보낼 내용 (직접 고쳐도 돼요)</label><textarea id="expText" rows="9"></textarea></div>
+    <div class="actions">
+      <a class="btn primary" id="smsBtn" href="#" target="_top" onclick="return onSms()">문자로 보내기</a>
+      <button class="btn" onclick="onShare()">공유</button>
+      <button class="btn" onclick="onCopy()">복사</button>
+    </div>
+  </div>
+</div>
+
+<!-- 카테고리 관리 -->
+<div class="dim" id="catDim" onclick="if(event.target===this)closeModal('catDim')">
+  <div class="sheet">
+    <h2>카테고리 관리</h2>
+    <form class="catRow" onsubmit="onAddCat(event)">
+      <input id="newCat" placeholder="새 카테고리 이름 (예: 갈곳, 먹을거)" autocomplete="off">
+      <button class="btn primary" type="submit">추가</button>
+    </form>
+    <div id="catList" style="margin-top:14px"></div>
+    <p class="hint">이름을 고치면 바로 저장돼요. 카테고리를 삭제하면 안에 있던 항목은 휴지통으로 가요.</p>
+    <div class="actions"><button class="btn" onclick="closeModal('catDim')">닫기</button></div>
+  </div>
+</div>
+
+<!-- 기록 · 통계 · 지출 -->
+<div class="dim" id="recDim" onclick="if(event.target===this)closeModal('recDim')">
+  <div class="sheet">
+    <div class="seg" id="recTabs" style="margin-bottom:6px"></div>
+    <div id="recBody"></div>
+    <div class="actions"><button class="btn" onclick="closeModal('recDim')">닫기</button></div>
+  </div>
+</div>
+
+<!-- 설정 -->
+<div class="dim" id="setDim" onclick="if(event.target===this)closeModal('setDim')">
+  <div class="sheet">
+    <h2>설정</h2>
+
+    <h3 style="margin-top:0">📱 이 기기 푸시</h3>
+    <div id="pushBox" class="hint" style="margin:0"></div>
+
+    <h3>🔔 시간 알림 받을 곳</h3>
+    <label class="opt"><input type="checkbox" id="sAlPush"> 푸시</label>
+    <label class="opt"><input type="checkbox" id="sAlTg"> 텔레그램</label>
+    <p class="hint">항목에 알림 시각을 넣으면 그 시각에 보내요 (1분 안쪽).</p>
+
+    <h3>☀️ 매일 요약</h3>
+    <label class="opt"><input type="checkbox" id="sEnabled" onchange="syncSetUI()"> <b>매일 요약 받기</b></label>
+    <div class="box" id="sBox">
+      <div class="field" style="margin-top:8px"><label>받는 시각</label><select id="sHour"></select></div>
+      <div class="field"><label>받을 곳</label>
+        <label class="opt"><input type="checkbox" id="sChPush"> 푸시</label>
+        <label class="opt"><input type="checkbox" id="sChTg"> 텔레그램</label>
+        <label class="opt"><input type="checkbox" id="sChMail"> 메일 <span class="hint" style="margin:0">(Apps Script 계정 메일로)</span></label>
+      </div>
+      <div class="field"><label>넣을 내용</label>
+        <label class="opt"><input type="checkbox" id="sDue"> 오늘 · 지난 기한</label>
+        <label class="opt"><input type="checkbox" id="sSoon"> 3일 안에 기한이 오는 항목</label>
+        <label class="opt"><input type="checkbox" id="sStar"> ★ 중요 항목</label>
+        <label class="opt"><input type="checkbox" id="sShop" onchange="syncSetUI()"> 장보기 목록 + 예상 합계</label>
+        <div class="field" id="sShopWrap" style="margin:4px 0 4px 26px"><select id="sShopCat"></select></div>
+      </div>
+      <p class="hint">보낼 항목이 없는 날은 건너뛰어요.</p>
+    </div>
+
+    <h3>✈️ 텔레그램 연결</h3>
+    <div id="tgBox"></div>
+
+    <h3>📅 구글 캘린더</h3>
+    <label class="opt"><input type="checkbox" id="sCal"> 기한 있는 항목을 '할일' 캘린더에 넣기</label>
+    <p class="hint" style="margin-left:26px">완료하면 제목 앞에 ✔가 붙어요. 처음 켜면 지금 있는 항목도 1~2분 안에 들어가요.</p>
+
+    <h3>👤 계정</h3>
+    <p class="hint" style="margin:0"><span id="sEmail"></span> · <button class="link" style="font-size:12px" onclick="onLogout()">로그아웃</button></p>
+
+    <div class="actions">
+      <button class="btn" id="testBtn" onclick="onTestMail()">테스트 발송</button>
+      <button class="btn" onclick="closeModal('setDim')">취소</button>
+      <button class="btn primary" id="saveSetBtn" onclick="onSaveSettings()">저장</button>
+    </div>
+  </div>
+</div>
+
+<div class="undobar" id="undo">
+  <span class="msg" id="undoMsg"></span>
+  <span class="amt" id="undoAmt" style="display:none">실제 <input type="number" id="undoAmtIn" inputmode="numeric" onchange="onUndoAmount()" onkeydown="if(event.key==='Enter')this.blur()"> 원</span>
+  <button onclick="doUndo()">되돌리기</button>
+  <button class="close" onclick="clearUndo()" aria-label="닫기">✕</button>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="app.js"></script>
+<script type="module" src="fb.bundle.js"></script>
+</body>
+</html>

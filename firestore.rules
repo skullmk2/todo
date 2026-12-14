@@ -1,0 +1,9 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // skullmk2@gmail.com 로 로그인한 경우에만 읽기·쓰기 허용
+    match /{document=**} {
+      allow read, write: if request.auth != null && request.auth.token.email == 'skullmk2@gmail.com';
+    }
+  }
+}

@@ -372,7 +372,7 @@
 
     <h3>카테고리</h3>
     <div class="seg" id="eCat"></div>
-    <p class="hint">반복을 켜면 완료할 때마다 다음 회차가 자동으로 생겨요. 기한이 없으면 오늘을 기준으로 해요. 사진은 바로 저장되고, 1분 안에 구글 드라이브로 옮겨져요. 사진을 누르면 드라이브에서 원본이 열려요.</p>
+    <p class="hint">반복을 켜면 완료할 때마다 다음 회차가 자동으로 생겨요. 기한이 없으면 오늘을 기준으로 해요. 사진은 바로 저장되고, 곧바로 구글 드라이브로 옮겨져요. 사진을 누르면 드라이브에서 원본이 열려요.</p>
     <div class="actions">
       <button class="btn danger" onclick="onDelete()">삭제</button>
       <button class="btn" onclick="closeModal('editDim')">취소</button>
@@ -464,7 +464,7 @@
     <h3>🔔 시간 알림 받을 곳</h3>
     <label class="opt"><input type="checkbox" id="sAlPush"> 푸시</label>
     <label class="opt"><input type="checkbox" id="sAlTg"> 텔레그램</label>
-    <p class="hint">항목에 알림 시각을 넣으면 그 시각에 보내요 (1분 안쪽).</p>
+    <p class="hint">항목에 알림 시각을 넣으면 그 시각(그 1분 안)에 보내요.</p>
 
     <h3>☀️ 매일 요약</h3>
     <label class="opt"><input type="checkbox" id="sEnabled" onchange="syncSetUI()"> <b>매일 요약 받기</b></label>
@@ -490,7 +490,10 @@
 
     <h3>📅 구글 캘린더</h3>
     <label class="opt"><input type="checkbox" id="sCal"> 기한 있는 항목을 '할일' 캘린더에 넣기</label>
-    <p class="hint" style="margin-left:26px">완료하면 제목 앞에 ✔가 붙어요. 처음 켜면 지금 있는 항목도 1~2분 안에 들어가요.</p>
+    <p class="hint" style="margin-left:26px">완료하면 제목 앞에 ✔가 붙어요. 처음 켜면 지금 있는 항목도 같이 들어가요.</p>
+
+    <h3>🛠 작업 담당 (Apps Script)</h3>
+    <div id="workerBox"></div>
 
     <h3>👤 계정</h3>
     <p class="hint" style="margin:0"><span id="sEmail"></span> · <button class="link" style="font-size:12px" onclick="onLogout()">로그아웃</button></p>

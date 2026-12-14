@@ -1,9 +1,21 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // skullmk2@gmail.com 로 로그인한 경우에만 읽기·쓰기 허용
-    match /{document=**} {
-      allow read, write: if request.auth != null && request.auth.token.email == 'skullmk2@gmail.com';
+    // 쓸 수 있는 계정 목록은 Apps Script 의 setup 이 config/access 에 적어요
+    function allowed() {
+      return request.auth != null
+        && request.auth.token.email in get(/databases/$(database)/documents/config/access).data.emails;
+    }
+
+    // 각자 자기 칸(users/내 uid/...)만 읽고 쓰기
+    match /users/{uid}/{document=**} {
+      allow read, write: if allowed() && request.auth.uid == uid;
+    }
+
+    // 작업 담당 주소 같은 공용 설정 (config/access 는 Apps Script 만 바꿈)
+    match /config/{doc} {
+      allow read: if allowed();
+      allow write: if allowed() && doc != 'access';
     }
   }
 }

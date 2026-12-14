@@ -1,7 +1,10 @@
 /*
  * 할일 앱 ↔ Firebase 연결층
  * - 화면 코드(index.html 안 일반 스크립트)는 window.FB 로만 Firebase 를 씀
- * - 데이터: items(항목), meta/state(카테고리·설정), meta/push(푸시 토큰), meta/telegram, jobs(작업 담당에게 맡기는 일), uploads(사진 원본 조각)
+ * - 데이터는 사람별 칸에: users/{uid}/ 아래 items(항목), meta/state(카테고리·설정), meta/push(푸시 토큰), meta/telegram,
+ *   jobs(작업 담당에게 맡기는 일), uploads(사진 원본 조각)
+ * - 공용: config/app (작업 담당 웹앱 주소), config/access (쓸 수 있는 계정, Apps Script 가 씀)
+ * - 작업을 맡기거나 알림 시각을 넣으면 작업 담당 웹앱에 바로 알려서 즉시 처리
  */
 import { initializeApp } from 'firebase/app';
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut, sendPasswordResetEmail } from 'firebase/auth';
@@ -21,12 +24,16 @@ try {
   db = initializeFirestore(app, {});
 }
 
-const itemsCol = () => collection(db, 'items');
-const itemRef = id => doc(db, 'items', id);
-const stateRef = () => doc(db, 'meta', 'state');
-const pushRef = () => doc(db, 'meta', 'push');
-const tgRef = () => doc(db, 'meta', 'telegram');
-const jobsCol = () => collection(db, 'jobs');
+let uid = '';
+const userRef = () => doc(db, 'users', uid);
+const itemsCol = () => collection(db, 'users', uid, 'items');
+const itemRef = id => doc(db, 'users', uid, 'items', id);
+const stateRef = () => doc(db, 'users', uid, 'meta', 'state');
+const pushRef = () => doc(db, 'users', uid, 'meta', 'push');
+const tgRef = () => doc(db, 'users', uid, 'meta', 'telegram');
+const jobsCol = () => collection(db, 'users', uid, 'jobs');
+const uploadRef = (pid, ...rest) => doc(db, 'users', uid, 'uploads', pid, ...rest);
+const appCfgRef = () => doc(db, 'config', 'app');
 
 /* 화면이 들고 있는 최신 상태 (영구 삭제 시 사진·일정 정보 찾을 때 씀) */
 const cache = { items: new Map(), state: null };
@@ -44,12 +51,64 @@ function clean(o) {
   return out;
 }
 function job(type, payload) {
-  return addDoc(jobsCol(), Object.assign({ type, at: Date.now() }, payload || {}));
+  const p = addDoc(jobsCol(), Object.assign({ type, at: Date.now() }, payload || {}));
+  p.then(() => notify({}), () => {});
+  return p;
 }
-function calJob(id) { return job('cal', { id }); }
+/** 저장이 서버에 반영된 뒤 알림 시각을 작업 담당에게 알려줌 */
+function withAlerts(p, list) {
+  const ats = list.map(x => x && x.alertAt).filter(t => typeof t === 'number' && t > 0);
+  if (ats.length) p.then(() => notify({ at: ats }), () => {});
+  return p;
+}
+
+/* ---------- 작업 담당(Apps Script 웹앱)에 바로 알리기 ---------- */
+let workerUrl = '';
+let pend = null, pendTimer = null, needRetry = false, onWorker = null;
+const workerState = { url: '', ok: null, error: '', at: 0 };
+function emitWorker() { if (onWorker) onWorker(Object.assign({}, workerState)); }
+function notify(req) {
+  if (!pend) pend = { at: [], settings: false, resync: false };
+  if (req.at) pend.at = pend.at.concat(req.at);
+  if (req.settings) pend.settings = true;
+  if (req.resync) pend.resync = true;
+  clearTimeout(pendTimer);
+  pendTimer = setTimeout(flush, 400);
+}
+async function flush() {
+  if (!pend) return;
+  if (!workerUrl || !auth.currentUser) { needRetry = true; return; }
+  const req = pend; pend = null;
+  try {
+    const idToken = await auth.currentUser.getIdToken();
+    // text/plain 으로 보내야 브라우저가 사전 확인(CORS preflight) 없이 바로 보냄
+    const res = await fetch(workerUrl, { method: 'POST', body: JSON.stringify(Object.assign({ idToken }, req)), headers: { 'Content-Type': 'text/plain;charset=utf-8' } });
+    const out = await res.json();
+    if (!out.ok) throw new Error(out.error || '작업 담당 오류');
+    needRetry = false;
+    Object.assign(workerState, { ok: true, error: '', at: Date.now() });
+  } catch (e) {
+    // 다시 보낼 때 빠지지 않게 되돌려 둠
+    pend = pend ? { at: req.at.concat(pend.at), settings: req.settings || pend.settings, resync: req.resync || pend.resync } : req;
+    needRetry = true;
+    Object.assign(workerState, { ok: false, error: String((e && e.message) || e), at: Date.now() });
+  }
+  emitWorker();
+}
+function retryNotify() { if (needRetry || pend) { notify({ resync: true }); } }
+window.addEventListener('online', retryNotify);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') retryNotify(); });
+
+/** 캘린더를 켰거나 이미 일정이 있는 항목만 캘린더 작업을 맡김 */
+function calJob(id) {
+  const on = cache.state && cache.state.settings && cache.state.settings.calEnabled;
+  const it = cache.items.get(id);
+  if (!on && !(it && it.eventId)) return Promise.resolve();
+  return job('cal', { id });
+}
 
 /* ---------- 로그인 ---------- */
-function onAuth(cb) { return onAuthStateChanged(auth, cb); }
+function onAuth(cb) { return onAuthStateChanged(auth, u => { uid = u ? u.uid : ''; cb(u); }); }
 function login(email, pw) { return signInWithEmailAndPassword(auth, email, pw); }
 function logout() { stopListening(); return signOut(auth); }
 function resetPassword(email) { return sendPasswordResetEmail(auth, email); }
@@ -74,8 +133,17 @@ function startListening(h) {
   }, e => h.onError && h.onError(e)));
   unsubs.push(onSnapshot(tgRef(), snap => { h.onTelegram && h.onTelegram(snap.exists() ? snap.data() : null); }, () => {}));
   unsubs.push(onSnapshot(pushRef(), snap => { h.onPush && h.onPush(snap.exists() ? snap.data() : null); }, () => {}));
+  onWorker = h.onWorker || null;
+  unsubs.push(onSnapshot(appCfgRef(), snap => {
+    const url = (snap.exists() && snap.data().workerUrl) || '';
+    const changed = url !== workerUrl;
+    workerUrl = url; workerState.url = url;
+    if (!url) { workerState.ok = null; workerState.error = ''; }
+    emitWorker();
+    if (url && changed) notify({ resync: true, settings: true });   // 주소가 생기거나 바뀌면 바로 인사 + 밀린 일 처리
+  }, () => {}));
 }
-function stopListening() { unsubs.forEach(u => { try { u(); } catch (e) {} }); unsubs = []; }
+function stopListening() { unsubs.forEach(u => { try { u(); } catch (e) {} }); unsubs = []; workerUrl = ''; pend = null; }
 
 /* ---------- 상태(카테고리·설정) ---------- */
 function saveState(patch) { return setDoc(stateRef(), patch, { merge: true }); }
@@ -90,14 +158,14 @@ function newItemData(it) {
 
 const api = {
   addItem(it) {
-    const p = setDoc(itemRef(it.id), newItemData(it));
+    const p = withAlerts(setDoc(itemRef(it.id), newItemData(it)), [it]);
     if (it.due) calJob(it.id);
     return p;
   },
   addItems(list) {
     const b = writeBatch(db);
     list.forEach(it => b.set(itemRef(it.id), newItemData(it)));
-    const p = b.commit();
+    const p = withAlerts(b.commit(), list);
     list.filter(it => it.due).forEach(it => calJob(it.id));
     return p;
   },
@@ -106,14 +174,14 @@ const api = {
     if (f.done === true && !f.doneAt) f.doneAt = Date.now();
     if (f.done === false) { f.doneAt = 0; if (f.actual === undefined) f.actual = ''; }
     delete f.id;
-    const p = updateDoc(itemRef(id), f);
+    const p = withAlerts(updateDoc(itemRef(id), f), [f]);
     if (Object.keys(f).some(k => CAL_FIELDS.indexOf(k) >= 0)) calJob(id);
     return p;
   },
   updateItems(ids, fields) {
     const b = writeBatch(db);
     ids.forEach(id => b.update(itemRef(id), clean(fields)));
-    return b.commit();
+    return withAlerts(b.commit(), [fields]);
   },
   /** 삭제 = 휴지통 (30일 뒤 작업 담당이 영구 삭제) */
   deleteItem(id) {
@@ -124,7 +192,7 @@ const api = {
   restoreDeleted(id, cat) {
     const f = { deletedAt: 0 };
     if (cat) f.cat = cat;
-    const p = updateDoc(itemRef(id), f);
+    const p = withAlerts(updateDoc(itemRef(id), f), [cache.items.get(id)]);
     calJob(id);
     return p;
   },
@@ -133,7 +201,7 @@ const api = {
     d.done = !!it.done; d.doneAt = it.doneAt || 0; d.archived = !!it.archived; d.deletedAt = 0;
     d.photos = it.photos || []; d.actual = it.actual === undefined ? '' : it.actual; d.preview = it.preview || null;
     d.eventId = it.eventId || '';
-    const p = setDoc(itemRef(it.id), d);
+    const p = withAlerts(setDoc(itemRef(it.id), d), [d]);
     calJob(it.id);
     return p;
   },
@@ -200,9 +268,12 @@ const api = {
   saveSettings(s) {
     const before = (cache.state && cache.state.settings) || {};
     const p = saveState({ settings: s });
+    p.then(() => notify({ settings: true }), () => {});
     if (s.calEnabled && !before.calEnabled) job('calAll');
     return p.then(() => s);
   },
+  saveWorkerUrl(url) { return setDoc(appCfgRef(), { workerUrl: url, at: Date.now() }, { merge: true }); },
+  pingWorker() { notify({ resync: true }); return Promise.resolve(); },
   sendTest(channels) { return job('test', { channels }); },
 
   /* --- 텔레그램 (토큰 저장 → 작업 담당이 1분 안에 연결 확인) --- */
@@ -224,9 +295,9 @@ const api = {
     const n = Math.ceil(data.length / CHUNK);
     for (let i = 0; i < n; i++) {
       // 각 조각은 따로 저장 (문서 하나 1MB 제한)
-      await setDoc(doc(db, 'uploads', pid, 'chunks', String(i).padStart(3, '0')), { i, d: data.slice(i * CHUNK, (i + 1) * CHUNK) });
+      await setDoc(uploadRef(pid, 'chunks', String(i).padStart(3, '0')), { i, d: data.slice(i * CHUNK, (i + 1) * CHUNK) });
     }
-    await setDoc(doc(db, 'uploads', pid), { itemId, mime: m[1], n, at: Date.now() });
+    await setDoc(uploadRef(pid), { itemId, mime: m[1], n, at: Date.now() });
     const it = cache.items.get(itemId);
     const photos = ((it && it.photos) || []).concat([{ id: pid, thumb, status: 'pending', driveId: '' }]);
     await updateDoc(itemRef(itemId), { photos });
@@ -245,8 +316,11 @@ const api = {
 
 /* ---------- 처음 쓰는 경우 기본값 만들기 ---------- */
 async function ensureState(defaults) {
+  const email = (auth.currentUser && auth.currentUser.email) || '';
+  await setDoc(userRef(), { email, at: Date.now() }, { merge: true }).catch(() => {});
   const s = await getDoc(stateRef()).catch(() => null);
   if (!s || !s.exists()) await setDoc(stateRef(), defaults, { merge: true });
+  notify({ resync: true, settings: true });
 }
 
 /* ---------- 푸시 ---------- */
@@ -304,6 +378,7 @@ registerSW();
 window.FB = {
   onAuth, login, logout, resetPassword, startListening, stopListening, ensureState, saveState, api,
   pushStatus, enablePush, disablePushHere, hasPushHere, onForegroundPush, isStandalone, isIOS,
-  currentEmail: () => (auth.currentUser && auth.currentUser.email) || ''
+  currentEmail: () => (auth.currentUser && auth.currentUser.email) || '',
+  workerStatus: () => Object.assign({}, workerState)
 };
 window.dispatchEvent(new Event('fb-ready'));

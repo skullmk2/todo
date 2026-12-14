@@ -15,7 +15,7 @@ let addCat = '';              // 전체 탭에서 추가할 카테고리
 let collapsed = {};           // 전체 탭에서 접은 카테고리
 const expanded = {};          // 체크리스트 펼친 항목
 let loaded = false;           // Firestore 첫 데이터 받았는지
-let tgState = null, pushState = null;
+let tgState = null, pushState = null, workerState = { url: '', ok: null, error: '' };
 
 /* ---------- 유틸 ---------- */
 const $ = id => document.getElementById(id);
@@ -444,7 +444,7 @@ function sendable(it) {
   const { done, created, doneAt, archived, photos, actual, preview, deletedAt, ...send } = it;
   return send;
 }
-/** 링크가 있고 미리보기가 없거나 바뀌었으면 작업 담당에게 맡김 (1분 안에 붙음) */
+/** 링크가 있고 미리보기가 없거나 바뀌었으면 작업 담당에게 맡김 (곧바로 붙음) */
 function maybePreview(it) {
   const u = firstUrl(it);
   if (!u) { if (it.preview) mutate('updateItem', it.id, { preview: null }).catch(() => {}); return; }
@@ -1037,7 +1037,7 @@ function openSettings() {
   $('sShopCat').value = cats.indexOf(s.mailShopCat) >= 0 ? s.mailShopCat : cats[0];
   $('sCal').checked = s.calEnabled;
   $('sEmail').textContent = myEmail || '';
-  syncSetUI(); renderPushBox();
+  syncSetUI(); renderPushBox(); renderWorkerBox();
   $('setDim').classList.add('show');
 }
 function syncSetUI() {
@@ -1048,12 +1048,12 @@ function syncSetUI() {
 function renderTgBox() {
   const t = tgState, box = $('tgBox');
   const form = `<p class="hint" style="margin:0 0 8px">① 텔레그램에서 <b>@BotFather</b> → <b>/newbot</b> → 봇 이름 2번 입력 → 받은 <b>토큰</b> 복사<br>
-       ② 방금 만든 봇을 열고 <b>시작</b> 또는 아무 메시지(예: 안녕) 보내기<br>③ 아래에 토큰을 붙여넣고 <b>연결</b> (1분 안에 확인해요)</p>
+       ② 방금 만든 봇을 열고 <b>시작</b> 또는 아무 메시지(예: 안녕) 보내기<br>③ 아래에 토큰을 붙여넣고 <b>연결</b></p>
        <div class="inline"><input id="tgToken" placeholder="123456789:ABC..." autocomplete="off" style="border:1px solid var(--line);background:var(--bg);color:var(--text);border-radius:8px;padding:8px 9px;font-size:14px;font-family:inherit">
        <button class="btn sm primary" id="tgBtn" onclick="onTgConnect()">연결</button></div>`;
   if (!t) { box.innerHTML = form; return; }
   if (t.status === 'ok') { box.innerHTML = `<p class="hint" style="margin:0"><span class="ok">✓ 텔레그램 연결됨</span> <button class="link" onclick="onTgDisconnect()">연결 해제</button></p>`; return; }
-  if (t.status === 'pending') { box.innerHTML = `<p class="hint" style="margin:0">⏳ 연결 확인 중이에요. 1분 안에 텔레그램으로 확인 메시지가 와요. <button class="link" onclick="onTgDisconnect()">취소</button></p>`; return; }
+  if (t.status === 'pending') { box.innerHTML = `<p class="hint" style="margin:0">⏳ 연결 확인 중이에요. 곧 텔레그램으로 확인 메시지가 와요. <button class="link" onclick="onTgDisconnect()">취소</button></p>`; return; }
   box.innerHTML = `<p class="hint" style="margin:0 0 6px;color:var(--danger)">연결 실패: ${esc(t.error || '알 수 없는 오류')}</p>` + form;
 }
 async function renderPushBox() {
@@ -1085,7 +1085,7 @@ async function onPushOff() {
 function onTgConnect() {
   const token = $('tgToken').value.trim(); if (!token) { toast('토큰을 붙여넣어 주세요'); return; }
   if (!/^\d+:[\w-]+$/.test(token)) { toast('토큰 형식이 아니에요. BotFather가 준 토큰 전체를 붙여넣어 주세요'); return; }
-  mutate('tgConnect', token).then(() => toast('1분 안에 연결을 확인해요')).catch(() => {});
+  mutate('tgConnect', token).then(() => toast('연결을 확인하고 있어요')).catch(() => {});
 }
 function onTgDisconnect() {
   if (!confirm('텔레그램 연결을 해제할까요?')) return;
@@ -1107,14 +1107,42 @@ function onSaveSettings() {
   mutate('saveSettings', s).catch(() => {});
   closeModal('setDim');
   let msg = s.mailEnabled ? `저장했어요 · 매일 ${hourLabel(s.mailHour)}에 요약을 보내요` : '저장했어요';
-  if (turningCalOn) msg += ' · 1~2분 안에 캘린더에 넣어요';
+  if (turningCalOn) msg += ' · 캘린더에 넣고 있어요';
   toast(msg);
 }
 function onTestMail() {
   const s = readSetUI();
   const channels = { push: s.alPush || (s.mailEnabled && s.chPush), tg: s.alTg || (s.mailEnabled && s.chTg), mail: s.mailEnabled && s.chMail };
   if (!channels.push && !channels.tg && !channels.mail) { toast('받을 곳을 하나 이상 골라 주세요'); return; }
-  mutate('sendTest', channels).then(() => toast('1분 안에 테스트 알림을 보내요')).catch(() => {});
+  mutate('sendTest', channels).then(() => toast('테스트 알림을 보내요')).catch(() => {});
+}
+function renderWorkerBox() {
+  const box = $('workerBox'); if (!box) return;
+  const w = workerState;
+  const form = (val) => `<div class="inline"><input id="workerUrl" placeholder="https://script.google.com/macros/s/.../exec" value="${esc(val || '')}" autocomplete="off" style="border:1px solid var(--line);background:var(--bg);color:var(--text);border-radius:8px;padding:8px 9px;font-size:14px;font-family:inherit;min-width:0;flex:1">
+       <button class="btn sm primary" onclick="onWorkerSave()">저장</button></div>`;
+  if (!w.url) {
+    box.innerHTML = `<p class="hint" style="margin:0 0 8px;color:var(--danger)">아직 연결 안 됨 — 알림·사진·미리보기가 동작하려면 필요해요.</p>
+      <p class="hint" style="margin:0 0 8px">Apps Script에서 <b>배포 → 새 배포 → 웹앱</b>으로 배포한 뒤 나온 <b>웹앱 URL</b>을 붙여넣어 주세요.</p>` + form('');
+    return;
+  }
+  const st = w.ok === true ? '<span class="ok">✓ 연결됨</span>'
+    : w.ok === false ? `<span style="color:var(--danger)">연결 실패: ${esc(w.error || '')}</span>`
+    : '확인 중…';
+  box.innerHTML = `<p class="hint" style="margin:0 0 8px">${st} <button class="link" onclick="onWorkerPing()">다시 확인</button> · <button class="link" onclick="this.closest('#workerBox').querySelector('.inline').style.display='flex'">주소 바꾸기</button></p>`
+    + form(w.url).replace('class="inline"', 'class="inline" style="display:none"');
+}
+function onWorkerSave() {
+  const url = $('workerUrl').value.trim();
+  if (!/^https:\/\/script\.google\.com\/(a\/[^\/]+\/)?macros\/s\/[\w-]+\/exec$/.test(url)) { toast('웹앱 URL 형식이 아니에요. …/exec 로 끝나는 주소 전체를 붙여넣어 주세요'); return; }
+  workerState = Object.assign({}, workerState, { url, ok: null, error: '' });
+  renderWorkerBox();
+  mutate('saveWorkerUrl', url).then(() => toast('저장했어요 · 연결을 확인해요')).catch(() => {});
+}
+function onWorkerPing() {
+  workerState = Object.assign({}, workerState, { ok: null });
+  renderWorkerBox();
+  mutate('pingWorker').catch(() => {});
 }
 function onLogout() {
   if (!confirm('로그아웃할까요? 다시 쓰려면 이메일과 비밀번호를 넣어야 해요.')) return;
@@ -1215,6 +1243,12 @@ function boot() {
       },
       onTelegram(t) { tgState = t; if ($('setDim').classList.contains('show')) renderTgBox(); },
       onPush(p) { pushState = p; if ($('setDim').classList.contains('show')) renderPushBox(); },
+      onWorker(w) {
+        const wasBad = workerState.ok === false;
+        workerState = w;
+        if ($('setDim').classList.contains('show')) renderWorkerBox();
+        if (w.ok === false && !wasBad) toast('작업 담당 연결 실패: ' + w.error);
+      },
       onError(e) { toast('불러오기 실패: ' + friendlyErr(e)); }
     });
     FB.onForegroundPush(payload => {

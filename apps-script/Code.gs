@@ -1,14 +1,24 @@
 /**
  * 할일 앱 — 작업 담당 (Apps Script)
- * 1분마다 tick() 이 돌면서:
- *   1) 알림 시각이 된 항목을 푸시·텔레그램으로 보냄
- *   2) 앱이 맡긴 일(jobs)을 처리: 캘린더 동기화, 링크 미리보기, 사진 드라이브로 옮기기, 텔레그램 연결, 테스트 발송
- *   3) 매일 요약 (설정한 시각)
- *   4) 30일 지난 휴지통 비우기 (하루 한 번)
- * 처음 한 번 setup 을 실행하세요.
+ *
+ * 두 가지 방식으로 일해요.
+ *  ● 웹앱(doPost): 앱이 무언가를 맡기면 그 자리에서 바로 처리
+ *      사진 드라이브로 옮기기, 링크 미리보기, 텔레그램 연결, 테스트 발송, 캘린더 등록,
+ *      그리고 "이 시각에 알림 있음" 메모
+ *  ● 1분 트리거(tick): 메모장(스크립트 속성)과 시계만 비교하고 바로 끝남
+ *      알림 시각이나 요약 시각이 됐을 때만 Firestore를 열어서 보냄
+ *      1시간에 한 번은 Firestore 전체를 훑어 메모장을 맞추고, 남은 작업을 처리
+ *      하루 한 번 30일 지난 휴지통 비우기
+ *
+ * 쓸 수 있는 계정: 이 스크립트 주인 계정 + 스크립트 속성 ALLOWED_EXTRA (쉼표로 구분한 이메일)
+ *   → 바꾼 뒤 setup 을 다시 실행하면 Firestore 규칙이 쓰는 목록(config/access)도 같이 바뀌어요.
+ *
+ * 처음 한 번: setup 실행 → 배포 → 새 배포 → 웹앱 (실행: 나 / 액세스: 모든 사용자)
+ * 코드를 바꾼 뒤: 배포 → 배포 관리 → 연필 → 버전: 새 버전 → 배포
  */
 
 const PROJECT = 'todo-6caa4';
+const API_KEY = 'AIzaSyCOVwS_R9qc5tVRbb-lbnz0adJVawQzfIk';   // Firebase 웹 설정의 apiKey (공개값)
 const APP_URL = 'https://skullmk2.github.io/todo/';
 const TZ = 'Asia/Seoul';
 const DOCS = 'projects/' + PROJECT + '/databases/(default)/documents';
@@ -16,39 +26,183 @@ const FS = 'https://firestore.googleapis.com/v1/';
 const CAL_NAME = '할일';
 const PHOTO_FOLDER = '할일 사진';
 const TRASH_DAYS = 30;
+const SYNC_EVERY = 60 * 60 * 1000;     // 1시간마다 전체 맞추기
+const PURGE_HOUR = 4;                  // 휴지통 비우기는 새벽 4시 이후 하루 한 번
 const DEFAULT_SETTINGS = { alPush: true, alTg: false, mailEnabled: false, mailHour: 7, chPush: true, chMail: false, chTg: false,
   mailDue: true, mailSoon: true, mailStar: true, mailShop: false, mailShopCat: '살거', calEnabled: false };
+
+/* ===== 지금 처리 중인 사용자 ===== */
+
+let UID = '';
+function U_(path) { return 'users/' + UID + (path ? '/' + path : ''); }
+function asUser_(uid, fn) {
+  const prev = UID;
+  UID = uid;
+  try { return fn(); } finally { UID = prev; }
+}
+
+/* ===== 메모장 (스크립트 속성) =====
+ * 'U:<uid>' → { email, next(다음 알림 ms, 0=없음), sumH(요약 시각, -1=끔), sumLast(마지막 요약 날짜) }
+ */
+
+function props_() { return PropertiesService.getScriptProperties(); }
+function getUser_(uid) {
+  const v = props_().getProperty('U:' + uid);
+  return v ? JSON.parse(v) : null;
+}
+function saveUser_(uid, patch) {
+  const u = Object.assign({ email: '', next: 0, sumH: -1, sumLast: '' }, getUser_(uid) || {}, patch);
+  props_().setProperty('U:' + uid, JSON.stringify(u));
+  return u;
+}
+function today_(now) { return Utilities.formatDate(new Date(now || Date.now()), TZ, 'yyyy-MM-dd'); }
+function hour_(now) { return Number(Utilities.formatDate(new Date(now || Date.now()), TZ, 'H')); }
+
+/** 쓸 수 있는 계정 목록 (소문자) */
+function allowed_() {
+  const owner = String(Session.getEffectiveUser().getEmail() || '').toLowerCase();
+  const extra = String(props_().getProperty('ALLOWED_EXTRA') || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+  return [owner].concat(extra).filter((v, i, a) => v && a.indexOf(v) === i);
+}
 
 /* ===== 설치 ===== */
 
 function setup() {
-  // 예전 트리거 정리 후 1분 트리거 하나만
   ScriptApp.getProjectTriggers().forEach(t => ScriptApp.deleteTrigger(t));
   ScriptApp.newTrigger('tick').timeBased().everyMinutes(1).create();
-  CalendarApp.getDefaultCalendar(); DriveApp.getRootFolder();
-  const st = getDoc_('meta/state');
-  Logger.log('Firestore 연결 ' + (st ? '확인 (카테고리: ' + (st.cats || []).join(', ') + ')' : '됨 (아직 앱을 한 번도 안 열었어요)'));
-  Logger.log('시간대: ' + Session.getScriptTimeZone() + (Session.getScriptTimeZone() === TZ ? '' : '  ⚠ 프로젝트 설정에서 서울로 바꿔 주세요'));
-  Logger.log('준비 완료 — 1분마다 실행돼요. 메일 주소: ' + Session.getEffectiveUser().getEmail());
+  Logger.log('1분 트리거 등록');
+  CalendarApp.getDefaultCalendar(); DriveApp.getRootFolder(); MailApp.getRemainingDailyQuota();
+  const res = fs_('get', FS + DOCS + '/users?pageSize=50');
+  if (res === null) {
+    Logger.log('⚠ Firestore 데이터베이스를 찾지 못했어요. Firebase 콘솔에서 Firestore를 만들었는지 확인해 주세요.');
+    return;
+  }
+  const list = allowed_();
+  fs_('patch', FS + DOCS + '/config/access?updateMask.fieldPaths=emails', { fields: toFields_({ emails: list }) });
+  Logger.log('Firestore 연결 확인 (쓸 수 있는 계정 ' + list.length + '개)');
+  const n = fullSync_(Date.now());
+  Logger.log(n ? '사용자 ' + n + '명 메모장 맞춤' : '아직 앱에 로그인한 적이 없어요 (로그인하면 자동으로 연결돼요)');
+  if (Session.getScriptTimeZone() !== TZ) Logger.log('⚠ 프로젝트 설정에서 시간대를 서울로 바꿔 주세요');
+  Logger.log('준비 완료 — 이제 배포 → 새 배포 → 웹앱으로 배포하고, 나온 주소를 앱 설정에 붙여넣어 주세요');
 }
 
-/** 1분마다 실행 */
+/* ===== 1분 트리거 ===== */
+
 function tick() {
+  const now = Date.now();
+  const all = props_().getProperties();
+  const hour = hour_(now), today = today_(now);
+  const due = [];
+  Object.keys(all).forEach(k => {
+    if (k.indexOf('U:') !== 0) return;
+    let u; try { u = JSON.parse(all[k]); } catch (e) { return; }
+    const alert = u.next > 0 && u.next <= now;
+    const sum = u.sumH === hour && u.sumLast !== today;
+    if (alert || sum) due.push({ uid: k.slice(2), alert: alert, sum: sum });
+  });
+  const needSync = now - Number(all.LAST_SYNC || 0) >= SYNC_EVERY;
+  const needPurge = all.LAST_PURGE !== today && hour >= PURGE_HOUR;
+  if (!due.length && !needSync && !needPurge) return;        // 대부분은 여기서 바로 끝나요
+
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(1000)) return;      // 이전 실행이 아직 돌고 있으면 건너뜀
+  if (!lock.tryLock(10000)) return;                           // 웹앱이 일하는 중이면 다음 분에
   try {
-    const now = Date.now();
-    safe_('알림', () => processAlerts_(now));
-    safe_('작업', () => processJobs_());
-    safe_('요약', () => maybeSummary_(now));
-    safe_('휴지통', () => maybePurge_(now));
+    due.forEach(d => asUser_(d.uid, () => {
+      if (d.alert) safe_('알림', () => processAlerts_(now));
+      if (d.sum) safe_('요약', () => maybeSummary_(now));
+    }));
+    if (needSync) safe_('맞추기', () => fullSync_(now));
+    if (needPurge) safe_('휴지통', () => purgeAll_(now));
   } finally {
     lock.releaseLock();
   }
 }
 
 function safe_(name, fn) {
-  try { fn(); } catch (e) { console.error(name + ' 실패: ' + (e && e.stack || e)); }
+  try { return fn(); } catch (e) { console.error(name + ' 실패: ' + (e && e.stack || e)); }
+}
+
+/** 모든 사용자: 다음 알림·요약 시각 다시 읽고, 남은 작업 처리 */
+function fullSync_(now) {
+  props_().setProperty('LAST_SYNC', String(now));
+  const users = listUsers_();
+  users.forEach(u => asUser_(u.uid, () => {
+    saveUser_(UID, { email: u.email });
+    safe_('다음 알림', refreshNext_);
+    safe_('요약 시각', refreshSummary_);
+    safe_('남은 작업', processJobs_);
+  }));
+  return users.length;
+}
+function listUsers_() {
+  const ok = allowed_();
+  const res = fs_('get', FS + DOCS + '/users?pageSize=100');
+  return ((res && res.documents) || []).map(docToObj_)
+    .map(d => ({ uid: d._id, email: String(d.email || '').toLowerCase() }))
+    .filter(u => ok.indexOf(u.email) >= 0);
+}
+
+/* ===== 웹앱 ===== */
+
+function doGet() {
+  return ContentService.createTextOutput('할일 작업 담당이 동작 중이에요.');
+}
+
+function doPost(e) {
+  let out;
+  try {
+    const req = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    const who = verify_(req.idToken);
+    const lock = LockService.getScriptLock();
+    lock.waitLock(25000);
+    try {
+      out = asUser_(who.uid, () => handle_(who, req));
+    } finally {
+      lock.releaseLock();
+    }
+  } catch (err) {
+    out = { ok: false, error: String((err && err.message) || err) };
+  }
+  return ContentService.createTextOutput(JSON.stringify(out)).setMimeType(ContentService.MimeType.JSON);
+}
+
+/**
+ * req: { idToken, at: [알림 ms...], settings: 설정 바뀜, resync: 다음 알림 다시 계산 }
+ * 어떤 요청이든 쌓인 작업은 바로 처리해요.
+ */
+function handle_(who, req) {
+  const now = Date.now();
+  const first = !getUser_(who.uid);
+  let u = saveUser_(who.uid, { email: who.email });
+  let next = u.next || 0;
+  (req.at || []).forEach(t => { t = Number(t); if (t > 0 && (!next || t < next)) next = t; });
+  if (next !== u.next) saveUser_(who.uid, { next: next });
+  if (first || req.resync) refreshNext_();
+  if (first || req.settings) refreshSummary_();
+  u = getUser_(who.uid);
+  if (u.next > 0 && u.next <= now) safe_('알림', () => processAlerts_(now));
+  const jobs = processJobs_();
+  return { ok: true, jobs: jobs, next: getUser_(who.uid).next || 0 };
+}
+
+/** Firebase 로그인 토큰 확인 → { uid, email } */
+function verify_(tok) {
+  if (!tok) throw new Error('로그인 정보가 없어요');
+  const key = 'tok:' + Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, tok));
+  const c = CacheService.getScriptCache();
+  const hit = c.get(key);
+  if (hit) return JSON.parse(hit);
+  const res = UrlFetchApp.fetch('https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=' + API_KEY, {
+    method: 'post', contentType: 'application/json', payload: JSON.stringify({ idToken: tok }), muteHttpExceptions: true
+  });
+  if (res.getResponseCode() !== 200) throw new Error('로그인이 만료됐어요. 앱을 새로고침해 주세요');
+  const user = (JSON.parse(res.getContentText()).users || [])[0];
+  if (!user) throw new Error('로그인 정보를 확인하지 못했어요');
+  const email = String(user.email || '').toLowerCase();
+  if (allowed_().indexOf(email) < 0) throw new Error('이 계정은 쓸 수 없어요');
+  const who = { uid: user.localId, email: email };
+  c.put(key, JSON.stringify(who), 1800);
+  return who;
 }
 
 /* ===== Firestore REST ===== */
@@ -98,20 +252,21 @@ function docToObj_(d) {
   return o;
 }
 
+/* 아래 함수들의 path 는 지금 사용자(UID) 기준 */
 function getDoc_(path) {
-  const d = fs_('get', FS + DOCS + '/' + path);
+  const d = fs_('get', FS + DOCS + '/' + U_(path));
   return d ? docToObj_(d) : null;
 }
 /** 일부 필드만 고치기 (문서가 없으면 만들어짐) */
 function patch_(path, obj) {
   const mask = Object.keys(obj).map(k => 'updateMask.fieldPaths=' + encodeURIComponent(k)).join('&');
-  return fs_('patch', FS + DOCS + '/' + path + '?' + mask, { fields: toFields_(obj) });
+  return fs_('patch', FS + DOCS + '/' + U_(path) + '?' + mask, { fields: toFields_(obj) });
 }
 function del_(path) {
-  try { fs_('delete', FS + DOCS + '/' + path); } catch (e) { console.warn('삭제 실패 ' + path + ': ' + e); }
+  try { fs_('delete', FS + DOCS + '/' + U_(path)); } catch (e) { console.warn('삭제 실패 ' + path + ': ' + e); }
 }
-/** 컬렉션 조회. where: [field, op, value] 배열들, orderBy: field */
-function query_(collection, opts, parentPath) {
+/** 컬렉션 조회. where: [field, op, value] 배열들, orderBy: field. sub: 사용자 아래 하위 경로 (예: uploads/p1) */
+function query_(collection, opts, sub) {
   opts = opts || {};
   const q = { from: [{ collectionId: collection }] };
   const filters = (opts.where || []).map(w => ({ fieldFilter: { field: { fieldPath: w[0] }, op: w[1], value: toFs_(w[2]) } }));
@@ -119,43 +274,48 @@ function query_(collection, opts, parentPath) {
   else if (filters.length > 1) q.where = { compositeFilter: { op: 'AND', filters: filters } };
   if (opts.orderBy) q.orderBy = [{ field: { fieldPath: opts.orderBy }, direction: opts.desc ? 'DESCENDING' : 'ASCENDING' }];
   if (opts.limit) q.limit = opts.limit;
-  const parent = FS + DOCS + (parentPath ? '/' + parentPath : '');
-  const res = fs_('post', parent + ':runQuery', { structuredQuery: q });
+  const res = fs_('post', FS + DOCS + '/' + U_(sub) + ':runQuery', { structuredQuery: q });
   return (res || []).filter(r => r.document).map(r => docToObj_(r.document));
 }
 
-/* ===== 설정 (2분 캐시) ===== */
+/* ===== 설정 ===== */
 
-function settings_(fresh) {
-  const c = CacheService.getScriptCache();
-  if (!fresh) {
-    const v = c.get('settings');
-    if (v) return JSON.parse(v);
-  }
+function settings_() {
   const st = getDoc_('meta/state') || {};
   const s = Object.assign({}, DEFAULT_SETTINGS, st.settings || {});
   s._lastSummary = st.lastSummary || '';
-  c.put('settings', JSON.stringify(s), 120);
   return s;
+}
+function userEmail_() {
+  const u = getUser_(UID);
+  return (u && u.email) || Session.getEffectiveUser().getEmail();
 }
 
 /* ===== 1) 시간 알림 ===== */
 
+/** 가장 이른 알림 시각을 메모장에 적기 */
+function refreshNext_() {
+  const l = query_('items', { where: [['alertAt', 'GREATER_THAN_OR_EQUAL', 0]], orderBy: 'alertAt', limit: 1 });
+  saveUser_(UID, { next: l.length ? Number(l[0].alertAt) : 0 });
+}
+
 function processAlerts_(now) {
   const due = query_('items', { where: [['alertAt', 'LESS_THAN_OR_EQUAL', now]], orderBy: 'alertAt', limit: 30 });
-  if (!due.length) return;
-  const s = settings_(true);
-  due.forEach(it => {
-    if (it.done || it.deletedAt || it.archived) { patch_('items/' + it.id, { alertAt: null }); return; }
-    const title = '🔔 ' + it.text;
-    const parts = [it.cat];
-    if (it.due) parts.push(dueLabel_(it.due));
-    if (it.memo) parts.push(String(it.memo).slice(0, 80));
-    const body = parts.filter(Boolean).join(' · ');
-    if (s.alPush) safe_('푸시', () => sendPush_(title, body, it.id));
-    if (s.alTg) safe_('텔레그램', () => tgSend_('<b>' + esc_(title) + '</b>\n' + esc_(body)));
-    patch_('items/' + it.id, { alertAt: null, alertedAt: now });
-  });
+  if (due.length) {
+    const s = settings_();
+    due.forEach(it => {
+      if (it.done || it.deletedAt || it.archived) { patch_('items/' + it.id, { alertAt: null }); return; }
+      const title = '🔔 ' + it.text;
+      const parts = [it.cat];
+      if (it.due) parts.push(dueLabel_(it.due));
+      if (it.memo) parts.push(String(it.memo).slice(0, 80));
+      const body = parts.filter(Boolean).join(' · ');
+      if (s.alPush) safe_('푸시', () => sendPush_(title, body, it.id));
+      if (s.alTg) safe_('텔레그램', () => tgSend_('<b>' + esc_(title) + '</b>\n' + esc_(body)));
+      patch_('items/' + it.id, { alertAt: null, alertedAt: now });
+    });
+  }
+  refreshNext_();
 }
 
 /* ===== 푸시 (FCM) ===== */
@@ -228,20 +388,23 @@ function tgConnect_() {
 
 function processJobs_() {
   const jobs = query_('jobs', { orderBy: 'at', limit: 25 });
-  if (!jobs.length) return;
-  const s = settings_(true);
+  if (!jobs.length) return 0;
+  const s = settings_();
   const started = Date.now();
+  let done = 0;
   jobs.forEach(j => {
-    if (Date.now() - started > 40000) return;            // 한 번에 너무 오래 걸리면 다음 실행으로
+    if (Date.now() - started > 40000) return;            // 한 번에 너무 오래 걸리면 다음 번에
     try {
       runJob_(j, s);
       del_('jobs/' + j._id);
+      done++;
     } catch (e) {
       const tries = (j.tries || 0) + 1;
       console.error('작업 실패 (' + j.type + ', ' + tries + '번째): ' + (e && e.stack || e));
       if (tries >= 3) del_('jobs/' + j._id); else patch_('jobs/' + j._id, { tries: tries });
     }
   });
+  return done;
 }
 
 function runJob_(j, s) {
@@ -280,7 +443,7 @@ function runJob_(j, s) {
       const body = '할일 목록 알림이 잘 와요 (' + Utilities.formatDate(new Date(), TZ, 'HH:mm') + ')';
       if (c.push) sendPush_(title, body, 'test');
       if (c.tg) tgSend_('<b>' + title + '</b>\n' + body);
-      if (c.mail) MailApp.sendEmail({ to: Session.getEffectiveUser().getEmail(), subject: '[할일] 테스트', htmlBody: '<p>' + body + '</p>', name: '할일 목록' });
+      if (c.mail) MailApp.sendEmail({ to: userEmail_(), subject: '[할일] 테스트', htmlBody: '<p>' + body + '</p>', name: '할일 목록' });
       break;
     }
     default: console.warn('모르는 작업: ' + j.type);
@@ -290,7 +453,7 @@ function runJob_(j, s) {
 /* ===== 사진: 조각 모아서 드라이브에 저장 ===== */
 
 function photoFolder_() {
-  const p = PropertiesService.getScriptProperties();
+  const p = props_();
   const id = p.getProperty('PHOTO_FOLDER');
   if (id) { try { return DriveApp.getFolderById(id); } catch (e) {} }
   const it = DriveApp.getFoldersByName(PHOTO_FOLDER);
@@ -325,7 +488,7 @@ function trashFile_(id) { try { DriveApp.getFileById(id).setTrashed(true); } cat
 /* ===== 구글 캘린더 ===== */
 
 function cal_() {
-  const p = PropertiesService.getScriptProperties();
+  const p = props_();
   const id = p.getProperty('CAL_ID');
   if (id) { const c = CalendarApp.getCalendarById(id); if (c) return c; }
   const found = CalendarApp.getCalendarsByName(CAL_NAME);
@@ -356,21 +519,26 @@ function removeEvent_(evId) {
 
 /* ===== 3) 매일 요약 ===== */
 
+/** 요약 시각을 메모장에 적기 */
+function refreshSummary_() {
+  const s = settings_();
+  saveUser_(UID, { sumH: s.mailEnabled ? Number(s.mailHour) : -1, sumLast: s._lastSummary || '' });
+}
+
 function maybeSummary_(now) {
-  const hour = Number(Utilities.formatDate(new Date(now), TZ, 'H'));
-  const s = settings_(false);
-  if (!s.mailEnabled || hour !== Number(s.mailHour)) return;
-  const today = Utilities.formatDate(new Date(now), TZ, 'yyyy-MM-dd');
-  const fresh = settings_(true);
-  if (fresh._lastSummary === today || !fresh.mailEnabled) return;
+  const today = today_(now);
+  const s = settings_();
+  // 설정이 바뀌었을 수 있으니 Firestore 기준으로 다시 확인
+  saveUser_(UID, { sumH: s.mailEnabled ? Number(s.mailHour) : -1, sumLast: s._lastSummary || '' });
+  if (!s.mailEnabled || hour_(now) !== Number(s.mailHour) || s._lastSummary === today) return;
   patch_('meta/state', { lastSummary: today });        // 먼저 표시해서 두 번 안 보내게
-  CacheService.getScriptCache().remove('settings');
+  saveUser_(UID, { sumLast: today });
   const items = query_('items', { where: [['done', 'EQUAL', false]] }).filter(i => !i.archived && !i.deletedAt);
-  const sum = buildSummary_(fresh, items, today);
+  const sum = buildSummary_(s, items, today);
   if (!sum) return;
-  if (fresh.chPush) safe_('요약 푸시', () => sendPush_(sum.subject, sum.pushBody, 'summary'));
-  if (fresh.chTg) safe_('요약 텔레그램', () => tgSend_(sum.tg));
-  if (fresh.chMail) safe_('요약 메일', () => MailApp.sendEmail({ to: Session.getEffectiveUser().getEmail(), subject: sum.subject, htmlBody: sum.html, name: '할일 목록' }));
+  if (s.chPush) safe_('요약 푸시', () => sendPush_(sum.subject, sum.pushBody, 'summary'));
+  if (s.chTg) safe_('요약 텔레그램', () => tgSend_(sum.tg));
+  if (s.chMail) safe_('요약 메일', () => MailApp.sendEmail({ to: userEmail_(), subject: sum.subject, htmlBody: sum.html, name: '할일 목록' }));
 }
 
 function addDays_(ymd, n) {
@@ -378,7 +546,7 @@ function addDays_(ymd, n) {
   return Utilities.formatDate(new Date(Date.UTC(p[0], p[1] - 1, p[2] + n)), 'UTC', 'yyyy-MM-dd');
 }
 function dueLabel_(due) {
-  const today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
+  const today = today_();
   const md = due.slice(5).replace('-', '/');
   return due < today ? md + ' 지남' : due === today ? '오늘' : due === addDays_(today, 1) ? '내일' : md;
 }
@@ -449,17 +617,16 @@ function buildSummary_(s, items, today) {
 
 /* ===== 4) 30일 지난 휴지통 비우기 (하루 한 번) ===== */
 
-function maybePurge_(now) {
-  const p = PropertiesService.getScriptProperties();
-  const day = Utilities.formatDate(new Date(now), TZ, 'yyyy-MM-dd');
-  if (p.getProperty('LAST_PURGE') === day) return;
-  p.setProperty('LAST_PURGE', day);
+function purgeAll_(now) {
+  props_().setProperty('LAST_PURGE', today_(now));
   const limit = now - TRASH_DAYS * 86400000;
-  query_('items', { where: [['deletedAt', 'GREATER_THAN', 0], ['deletedAt', 'LESS_THAN', limit]] }).forEach(it => {
-    (it.photos || []).forEach(ph => { if (ph.driveId) trashFile_(ph.driveId); else if (ph.id) deleteUpload_(ph.id); });
-    if (it.eventId) removeEvent_(it.eventId);
-    del_('items/' + it.id);
-  });
+  Object.keys(props_().getProperties()).filter(k => k.indexOf('U:') === 0).forEach(k => asUser_(k.slice(2), () => {
+    query_('items', { where: [['deletedAt', 'GREATER_THAN', 0], ['deletedAt', 'LESS_THAN', limit]] }).forEach(it => {
+      (it.photos || []).forEach(ph => { if (ph.driveId) trashFile_(ph.driveId); else if (ph.id) deleteUpload_(ph.id); });
+      if (it.eventId) removeEvent_(it.eventId);
+      del_('items/' + it.id);
+    });
+  }));
 }
 
 /* ===== 링크 미리보기 ===== */
